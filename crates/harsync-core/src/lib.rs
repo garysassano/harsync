@@ -10,6 +10,7 @@ pub mod config;
 pub mod harnesses;
 pub mod paths;
 pub mod resolve;
+pub mod skills;
 pub mod state;
 
 pub use config::Config;
