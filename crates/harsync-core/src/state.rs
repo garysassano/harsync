@@ -479,8 +479,8 @@ mod tests {
         let lock = store.try_lock().unwrap();
         let mut state = State::default();
         state.tool_pins.insert(
-            "aws-mcp".into(),
-            BTreeMap::from([("aws___list_regions".into(), "abc123".into())]),
+            "docs".into(),
+            BTreeMap::from([("search_docs".into(), "abc123".into())]),
         );
         store.save_state(&lock, &state).unwrap();
         drop(lock);
@@ -517,17 +517,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = StateStore::new(dir.path().join("state"));
         let native_file = dir.path().join("mcp.json");
-        let after_bytes = b"{\"mcpServers\":{\"aws-mcp\":{}}}\n";
+        let after_bytes = b"{\"mcpServers\":{\"docs\":{}}}\n";
         fs::write(&native_file, after_bytes).unwrap();
 
         let mut next = State::default();
-        let key = mcp_entry_key(&native_file, "aws-mcp");
+        let key = mcp_entry_key(&native_file, "docs");
         next.mcp.insert(
             key.clone(),
             McpOwnershipRecord {
                 target: "claude".into(),
                 path: native_file.display().to_string(),
-                name: "aws-mcp".into(),
+                name: "docs".into(),
                 hash: "deadbeef".into(),
                 section: vec!["mcpServers".into()],
                 option_hashes: BTreeMap::new(),
@@ -572,7 +572,7 @@ mod tests {
 
         let mut next = State::default();
         next.tool_pins
-            .insert("aws-mcp".into(), BTreeMap::from([("t".into(), "h".into())]));
+            .insert("docs".into(), BTreeMap::from([("t".into(), "h".into())]));
 
         let lock = store.try_lock().unwrap();
         store

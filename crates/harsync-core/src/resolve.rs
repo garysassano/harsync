@@ -1,8 +1,10 @@
-//! Harness, account, and environment-variable path resolution.
+//! Harness, profile, and environment-variable path resolution.
 //!
-//! Resolves concrete filesystem destinations for every built-in harness and
-//! declared `[accounts.<name>]` profile while enforcing:
-//! - account-shell shadowing immunity (`CLAUDE_CONFIG_DIR` matching a declared account),
+//! Resolves concrete filesystem destinations for every declared entry in
+//! `[harnesses.<name>]` while enforcing:
+//! - smart skill auto-detection (skips redundant linking when the harness
+//!   already scans `[skills].source` natively),
+//! - profile-shell shadowing immunity (`CLAUDE_CONFIG_DIR` matching a declared profile),
 //! - undeclared environment-redirect diagnostics,
 //! - OpenCode `.jsonc`/`.json` consolidation rules,
 //! - Pi vs. OMP `PI_CODING_AGENT_DIR` overlap protection.
@@ -12,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::config::Config;
+use crate::config::{Config, HarnessConfig};
 use crate::harnesses::{self, HarnessSpec, McpFormat};
 use crate::paths::{Env, expand_home, fold_home, same_path};
 use crate::{Code, Coded};
@@ -21,20 +23,20 @@ use crate::{Code, Coded};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EnvNotice {
-    /// An active shell env var matches a declared account's `config_dir`, so
+    /// An active shell env var matches a declared profile's `config_dir`, so
     /// the plain harness keeps syncing its default home instead of colliding.
-    ShadowedByAccount {
+    ShadowedByProfile {
         /// Environment variable name (for example `CLAUDE_CONFIG_DIR`).
         env_var: String,
         /// Plain harness name (for example `claude`).
         agent: String,
-        /// Declared account target whose `config_dir` matches the env var.
-        account: String,
+        /// Declared profile name whose `config_dir` matches the env var.
+        profile: String,
         /// Default path that the plain harness continues to sync.
         default_path: PathBuf,
     },
     /// An active shell env var redirects a plain harness to a directory that
-    /// no `[accounts.<name>]` entry declares.
+    /// no `[harnesses.<name>]` profile declares.
     UndeclaredRedirect {
         /// Environment variable name.
         env_var: String,
@@ -49,50 +51,57 @@ pub enum EnvNotice {
     },
 }
 
-/// Resolved concrete destinations for a single built-in harness or account target.
+/// Resolved concrete destinations for one declared `[harnesses.<name>]` entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolvedTarget {
-    /// Target name as configured (either a canonical harness name or an account name).
+    /// Target name as declared under `[harnesses.<name>]`.
     pub name: String,
     /// Underlying canonical built-in harness name.
     pub agent: String,
-    /// Whether this target comes from `[accounts.<name>]`.
-    pub is_account: bool,
+    /// Whether this target is an extra profile with its own `config_dir`.
+    pub is_profile: bool,
     /// Resolved configuration root directory, if applicable.
     pub config_dir: Option<PathBuf>,
     /// Resolved skills destination directory.
     pub skills_dir: PathBuf,
-    /// Whether skills syncing is enabled on this target.
+    /// Whether skill symlink fan-out is enabled for this harness.
     pub skills_enabled: bool,
+    /// True when `skills_enabled` is false automatically because this harness
+    /// already scans `[skills].source` natively.
+    pub skills_auto_scanned: bool,
     /// Active directories this runtime scans for skills (primary + non-disabled `also_scans`).
     pub scan_paths: Vec<PathBuf>,
     /// Resolved global instructions destination file, if supported.
     pub instructions_file: Option<PathBuf>,
-    /// Whether global instructions syncing is enabled on this target.
+    /// Whether global instructions syncing is enabled for this harness.
     pub instructions_enabled: bool,
     /// Resolved MCP configuration file path, if supported.
     pub mcp_file: Option<PathBuf>,
+    /// Whether MCP syncing is enabled for this harness.
+    pub mcp_enabled: bool,
     /// Native MCP file format, if supported.
     pub mcp_format: Option<McpFormat>,
 }
 
-/// Complete resolved target map plus environment diagnostics for one run.
+/// Complete resolved harness map plus environment diagnostics for one run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolution {
-    /// Every built-in harness and declared account keyed by target name.
+    /// Every declared harness/profile keyed by its `[harnesses.<name>]` key.
     pub targets: BTreeMap<String, ResolvedTarget>,
     /// Notices describing env-var shadowing or undeclared redirects.
     pub notices: Vec<EnvNotice>,
 }
 
 impl Resolution {
-    /// Looks up a resolved target by exact account name or built-in harness name/alias.
+    /// Looks up a resolved target by declared name or built-in alias.
     pub fn get(&self, name: &str) -> Option<&ResolvedTarget> {
         if let Some(target) = self.targets.get(name) {
             return Some(target);
         }
         let canonical = harnesses::canonical_name(name)?;
-        self.targets.get(canonical)
+        self.targets
+            .values()
+            .find(|t| !t.is_profile && t.agent == canonical)
     }
 
     /// Returns an undeclared redirect notice for `agent`, if one was detected.
@@ -107,39 +116,44 @@ impl Resolution {
     }
 }
 
-/// Resolves all built-in harnesses and declared `[accounts.*]` profiles against `env`.
+/// Resolves all declared `[harnesses.<name>]` entries against `env`.
 pub fn resolve_targets(config: &Config, env: &Env) -> anyhow::Result<Resolution> {
-    // 1. Validate and resolve declared accounts first so plain harnesses can
-    //    detect when a shell env var points at a declared account's config_dir.
-    let mut targets = BTreeMap::new();
-    let mut accounts_by_agent: BTreeMap<&'static str, Vec<(String, PathBuf)>> = BTreeMap::new();
+    let skills_source = config
+        .skills
+        .as_ref()
+        .map(|s| expand_home(&s.source, &env.home));
 
-    for (acct_name, acct) in &config.accounts {
-        let spec = harnesses::find(&acct.agent).ok_or_else(|| {
+    // 1. Resolve extra profiles first so plain harnesses detect shell env-var shadowing.
+    let mut targets = BTreeMap::new();
+    let mut profiles_by_agent: BTreeMap<&'static str, Vec<(String, PathBuf)>> = BTreeMap::new();
+
+    for (name, hcfg) in &config.harnesses {
+        if !hcfg.is_profile() {
+            continue;
+        }
+        let agent_raw = hcfg.agent.as_deref().unwrap_or("");
+        let spec = harnesses::find(agent_raw).ok_or_else(|| {
             Coded::new(
                 Code::HarnessNotFound,
-                format!(
-                    "accounts.{acct_name}.agent: unknown harness '{}'",
-                    acct.agent
-                ),
+                format!("harnesses.{name}.agent: unknown harness '{agent_raw}'"),
             )
         })?;
         let default_root = spec.config_dir.ok_or_else(|| {
             Coded::new(
                 Code::ConfigInvalid,
                 format!(
-                    "accounts.{acct_name}.agent: '{}' does not support account targets",
+                    "harnesses.{name}.agent: '{}' does not support isolated config_dir profiles",
                     spec.name
                 ),
             )
         })?;
         let default_root_abs = expand_home(default_root, &env.home);
-        let acct_dir = expand_home(&acct.config_dir, &env.home);
-        if same_path(&acct_dir, &default_root_abs) {
+        let profile_dir = expand_home(hcfg.config_dir.as_deref().unwrap_or(""), &env.home);
+        if same_path(&profile_dir, &default_root_abs) {
             return Err(anyhow::Error::new(Coded::new(
                 Code::ConfigInvalid,
                 format!(
-                    "accounts.{acct_name}.config_dir: matches the default {} directory ({}); use the '{}' target directly",
+                    "harnesses.{name}.config_dir: matches the default {} directory ({}); declare [harnesses.{}] directly",
                     spec.name,
                     fold_home(&default_root_abs, &env.home),
                     spec.name
@@ -147,58 +161,73 @@ pub fn resolve_targets(config: &Config, env: &Env) -> anyhow::Result<Resolution>
             )));
         }
 
-        // Check duplicate canonical config_dir across accounts.
         for existing in targets.values() {
             let existing: &ResolvedTarget = existing;
             if let Some(other_dir) = &existing.config_dir
-                && same_path(other_dir, &acct_dir)
+                && same_path(other_dir, &profile_dir)
             {
                 return Err(anyhow::Error::new(Coded::new(
                     Code::ConfigInvalid,
                     format!(
-                        "accounts.{acct_name}.config_dir: resolves to the same directory as account '{}'",
+                        "harnesses.{name}.config_dir: resolves to the same directory as profile '{}'",
                         existing.name
                     ),
                 )));
             }
         }
 
-        let resolved = resolve_account_target(
-            acct_name,
+        let resolved = resolve_profile_target(
+            name,
             spec,
-            &acct_dir,
-            acct.skills,
-            acct.instructions,
+            &profile_dir,
+            hcfg,
+            skills_source.as_deref(),
             env,
         )?;
-        accounts_by_agent
+        profiles_by_agent
             .entry(spec.name)
             .or_default()
-            .push((acct_name.clone(), acct_dir));
-        targets.insert(acct_name.clone(), resolved);
+            .push((name.clone(), profile_dir));
+        targets.insert(name.clone(), resolved);
     }
 
-    // 2. Resolve every built-in harness, guarding against account-shell shadowing.
+    // 2. Resolve declared plain built-in harnesses, guarding against profile-shell shadowing.
     let mut notices = Vec::new();
-    for spec in harnesses::built_in() {
+    for (name, hcfg) in &config.harnesses {
+        if hcfg.is_profile() {
+            continue;
+        }
+        let spec = harnesses::find(name).ok_or_else(|| {
+            Coded::new(
+                Code::HarnessNotFound,
+                format!("harnesses.{name}: unknown built-in harness"),
+            )
+        })?;
         let (override_dir, notice) =
-            resolve_plain_override(spec, accounts_by_agent.get(spec.name), env);
+            resolve_plain_override(spec, profiles_by_agent.get(spec.name), env);
         if let Some(n) = notice {
             notices.push(n);
         }
-        let resolved = resolve_plain_target(spec, override_dir.as_deref(), env)?;
-        targets.insert(spec.name.to_string(), resolved);
+        let resolved = resolve_plain_target(
+            name,
+            spec,
+            override_dir.as_deref(),
+            hcfg,
+            skills_source.as_deref(),
+            env,
+        )?;
+        targets.insert(name.clone(), resolved);
     }
 
-    // 3. Enforce Pi vs OMP overlap guard when both are active in config.
-    check_pi_omp_overlap(config, &targets)?;
+    // 3. Enforce Pi vs OMP overlap guard when both are declared and active.
+    check_pi_omp_overlap(&targets)?;
 
     Ok(Resolution { targets, notices })
 }
 
 fn resolve_plain_override(
     spec: &'static HarnessSpec,
-    declared_accounts: Option<&Vec<(String, PathBuf)>>,
+    declared_profiles: Option<&Vec<(String, PathBuf)>>,
     env: &Env,
 ) -> (Option<PathBuf>, Option<EnvNotice>) {
     let Some(env_var) = spec.env_var else {
@@ -209,7 +238,6 @@ fn resolve_plain_override(
     };
     let default_root = spec.config_dir.map(|d| expand_home(d, &env.home));
 
-    // If the env var already equals the default root, it is not a redirect.
     if default_root
         .as_deref()
         .is_some_and(|def| same_path(&override_dir, def))
@@ -217,18 +245,16 @@ fn resolve_plain_override(
         return (None, None);
     }
 
-    // If the env var points at a declared account's config_dir, keep the plain
-    // harness pinned to its default home so sync is shell-independent.
-    if let Some(accounts) = declared_accounts {
-        for (acct_name, acct_dir) in accounts {
-            if same_path(&override_dir, acct_dir) {
+    if let Some(profiles) = declared_profiles {
+        for (profile_name, profile_dir) in profiles {
+            if same_path(&override_dir, profile_dir) {
                 let default_path = default_mcp_or_root(spec, env);
                 return (
                     None,
-                    Some(EnvNotice::ShadowedByAccount {
+                    Some(EnvNotice::ShadowedByProfile {
                         env_var: env_var.to_string(),
                         agent: spec.name.to_string(),
-                        account: acct_name.clone(),
+                        profile: profile_name.clone(),
                         default_path,
                     }),
                 );
@@ -236,14 +262,12 @@ fn resolve_plain_override(
         }
     }
 
-    // Undeclared redirect: plain harness follows the env var, and we emit a
-    // clear diagnostic naming the [accounts.<name>] declaration that settles it.
     let default_path = default_mcp_or_root(spec, env);
     let redirected_path =
         mcp_path_for_root(spec, &override_dir).unwrap_or_else(|| override_dir.clone());
     let folded_dir = fold_home(&override_dir, &env.home);
     let hint = format!(
-        "declare [accounts.<name>] with agent = \"{}\" and config_dir = \"{folded_dir}\" to sync both from any shell",
+        "declare [harnesses.<name>] with agent = \"{}\" and config_dir = \"{folded_dir}\" to sync both from any shell",
         spec.name
     );
 
@@ -269,8 +293,11 @@ fn default_mcp_or_root(spec: &HarnessSpec, env: &Env) -> PathBuf {
 }
 
 fn resolve_plain_target(
+    declared_name: &str,
     spec: &HarnessSpec,
     override_dir: Option<&Path>,
+    hcfg: &HarnessConfig,
+    skills_source: Option<&Path>,
     env: &Env,
 ) -> anyhow::Result<ResolvedTarget> {
     let default_root = spec.config_dir.map(|d| expand_home(d, &env.home));
@@ -291,6 +318,9 @@ fn resolve_plain_target(
         env,
     );
 
+    let (skills_enabled, skills_auto_scanned) =
+        compute_skills_enabled(hcfg.skills, skills_source, &scan_paths);
+
     let instructions_file = spec.instructions_file.map(|raw| {
         let default_instr = expand_home(raw, &env.home);
         match (override_dir, default_root.as_deref()) {
@@ -302,63 +332,96 @@ fn resolve_plain_target(
     let mcp_file = resolve_mcp_path(spec, override_dir, env)?;
 
     Ok(ResolvedTarget {
-        name: spec.name.to_string(),
+        name: declared_name.to_string(),
         agent: spec.name.to_string(),
-        is_account: false,
+        is_profile: false,
         config_dir: effective_root,
         skills_dir,
-        skills_enabled: true,
+        skills_enabled,
+        skills_auto_scanned,
         scan_paths,
         instructions_file,
-        instructions_enabled: spec.instructions_file.is_some(),
+        instructions_enabled: hcfg.instructions && spec.instructions_file.is_some(),
         mcp_file,
+        mcp_enabled: hcfg.mcp && spec.mcp.is_some(),
         mcp_format: spec.mcp.map(|m| m.format),
     })
 }
 
-fn resolve_account_target(
-    acct_name: &str,
+fn resolve_profile_target(
+    profile_name: &str,
     spec: &HarnessSpec,
-    acct_dir: &Path,
-    skills_enabled: bool,
-    instructions_enabled: bool,
+    profile_dir: &Path,
+    hcfg: &HarnessConfig,
+    skills_source: Option<&Path>,
     env: &Env,
 ) -> anyhow::Result<ResolvedTarget> {
     let default_root = expand_home(
-        spec.config_dir.expect("account agent has config_dir"),
+        spec.config_dir.expect("profile agent has config_dir"),
         &env.home,
     );
-    let skills_dir = derive_skills_dir(spec, &default_root, acct_dir, &env.home);
-    let scan_paths =
-        compute_scan_paths(spec, Some(&default_root), Some(acct_dir), &skills_dir, env);
+    let skills_dir = derive_skills_dir(spec, &default_root, profile_dir, &env.home);
+    let scan_paths = compute_scan_paths(
+        spec,
+        Some(&default_root),
+        Some(profile_dir),
+        &skills_dir,
+        env,
+    );
+
+    let (skills_enabled, skills_auto_scanned) =
+        compute_skills_enabled(hcfg.skills, skills_source, &scan_paths);
 
     let instructions_file = spec.instructions_file.map(|raw| {
         let default_instr = expand_home(raw, &env.home);
-        relocate_if_inside(&default_instr, &default_root, acct_dir)
+        relocate_if_inside(&default_instr, &default_root, profile_dir)
     });
 
-    let mcp_file = resolve_mcp_path(spec, Some(acct_dir), env)?;
+    let mcp_file = resolve_mcp_path(spec, Some(profile_dir), env)?;
 
     Ok(ResolvedTarget {
-        name: acct_name.to_string(),
+        name: profile_name.to_string(),
         agent: spec.name.to_string(),
-        is_account: true,
-        config_dir: Some(acct_dir.to_path_buf()),
+        is_profile: true,
+        config_dir: Some(profile_dir.to_path_buf()),
         skills_dir,
         skills_enabled,
+        skills_auto_scanned,
         scan_paths,
         instructions_file,
-        instructions_enabled: instructions_enabled && spec.instructions_file.is_some(),
+        instructions_enabled: hcfg.instructions && spec.instructions_file.is_some(),
         mcp_file,
+        mcp_enabled: hcfg.mcp && spec.mcp.is_some(),
         mcp_format: spec.mcp.map(|m| m.format),
     })
 }
 
-/// Derives an account or redirected harness's skills directory.
+/// Determines whether skill linking is enabled for a harness.
 ///
-/// Prefers the primary `skills_dir` if it lives inside `default_root`, otherwise
-/// picks the first `also_scans` entry inside `default_root` (e.g. Codex's
-/// `~/.codex/skills` -> `<config_dir>/skills`), falling back to `<target_root>/skills`.
+/// - Explicit `Some(true)` -> enabled.
+/// - Explicit `Some(false)` -> disabled.
+/// - Automatic `None` -> disabled when the harness already scans `skills_source`
+///   natively (so Codex/OpenCode/Pi/OMP/Antigravity don't get redundant links
+///   into `~/.agents/skills`), enabled otherwise.
+fn compute_skills_enabled(
+    explicit: Option<bool>,
+    skills_source: Option<&Path>,
+    scan_paths: &[PathBuf],
+) -> (bool, bool) {
+    match explicit {
+        Some(flag) => (flag, false),
+        None => {
+            let already_scans_source =
+                skills_source.is_some_and(|src| scan_paths.iter().any(|scan| same_path(scan, src)));
+            if already_scans_source {
+                (false, true)
+            } else {
+                (true, false)
+            }
+        }
+    }
+}
+
 fn derive_skills_dir(
     spec: &HarnessSpec,
     default_root: &Path,
@@ -395,8 +458,6 @@ fn compute_scan_paths(
     let mut out = Vec::new();
     push_unique_path(&mut out, skills_dir.to_path_buf());
 
-    // Include default primary skills path when external (e.g. Codex account still
-    // scans ~/.agents/skills outside ~/.codex).
     let default_primary = expand_home(spec.skills_dir, &env.home);
     if let (Some(def), Some(_)) = (default_root, target_root) {
         if default_primary.strip_prefix(def).is_err() {
@@ -427,8 +488,6 @@ fn push_unique_path(list: &mut Vec<PathBuf>, candidate: PathBuf) {
     }
 }
 
-/// Resolves a harness's MCP config file path, applying OpenCode's `.jsonc`/`.json`
-/// consolidation rule and `$XDG_CONFIG_HOME` support.
 fn resolve_mcp_path(
     spec: &HarnessSpec,
     override_root: Option<&Path>,
@@ -493,61 +552,40 @@ pub fn resolve_opencode_jsonc_path(dir: &Path) -> anyhow::Result<PathBuf> {
     }
 }
 
-fn check_pi_omp_overlap(
-    config: &Config,
-    targets: &BTreeMap<String, ResolvedTarget>,
-) -> anyhow::Result<()> {
-    let uses_mcp = |target_name: &str| {
-        config.mcp.as_ref().is_some_and(|m| {
-            m.servers.values().any(|s| {
-                s.targets
-                    .iter()
-                    .any(|t| harnesses::canonical_name(t).unwrap_or(t) == target_name)
-            })
-        })
-    };
+fn check_pi_omp_overlap(targets: &BTreeMap<String, ResolvedTarget>) -> anyhow::Result<()> {
+    let pi = targets.values().find(|t| !t.is_profile && t.agent == "pi");
+    let omp = targets.values().find(|t| !t.is_profile && t.agent == "omp");
 
-    if uses_mcp("pi")
-        && uses_mcp("omp")
-        && let (Some(pi), Some(omp)) = (targets.get("pi"), targets.get("omp"))
-        && let (Some(pi_mcp), Some(omp_mcp)) = (&pi.mcp_file, &omp.mcp_file)
-        && same_path(pi_mcp, omp_mcp)
-    {
-        return Err(anyhow::Error::new(
-            Coded::new(
-                Code::EnvOverlap,
-                format!(
-                    "pi and omp MCP destinations overlap at {}; use separate config directories",
-                    pi_mcp.display()
-                ),
-            )
-            .with("path", pi_mcp.display().to_string()),
-        ));
-    }
+    if let (Some(pi), Some(omp)) = (pi, omp) {
+        if pi.mcp_enabled
+            && omp.mcp_enabled
+            && let (Some(pi_mcp), Some(omp_mcp)) = (&pi.mcp_file, &omp.mcp_file)
+            && same_path(pi_mcp, omp_mcp)
+        {
+            return Err(anyhow::Error::new(
+                Coded::new(
+                    Code::EnvOverlap,
+                    format!(
+                        "pi and omp MCP destinations overlap at {}; use separate config directories",
+                        pi_mcp.display()
+                    ),
+                )
+                .with("path", pi_mcp.display().to_string()),
+            ));
+        }
 
-    let uses_skills = |target_name: &str| {
-        config.skills.as_ref().is_some_and(|s| {
-            s.targets
-                .iter()
-                .any(|t| harnesses::canonical_name(t).unwrap_or(t) == target_name)
-        })
-    };
-
-    if uses_skills("pi")
-        && uses_skills("omp")
-        && let (Some(pi), Some(omp)) = (targets.get("pi"), targets.get("omp"))
-        && same_path(&pi.skills_dir, &omp.skills_dir)
-    {
-        return Err(anyhow::Error::new(
-            Coded::new(
-                Code::EnvOverlap,
-                format!(
-                    "pi and omp skills destinations overlap at {}; use separate config directories",
-                    pi.skills_dir.display()
-                ),
-            )
-            .with("path", pi.skills_dir.display().to_string()),
-        ));
+        if pi.skills_enabled && omp.skills_enabled && same_path(&pi.skills_dir, &omp.skills_dir) {
+            return Err(anyhow::Error::new(
+                Coded::new(
+                    Code::EnvOverlap,
+                    format!(
+                        "pi and omp skills destinations overlap at {}; use separate config directories",
+                        pi.skills_dir.display()
+                    ),
+                )
+                .with("path", pi.skills_dir.display().to_string()),
+            ));
+        }
     }
 
     Ok(())
@@ -558,24 +596,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn account_env_shadowing_keeps_plain_claude_on_default_home() {
+    fn profile_env_shadowing_keeps_plain_claude_on_default_home() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
-        let alt = home.join(".claude-alt");
-        std::fs::create_dir_all(&alt).unwrap();
+        let work = home.join(".claude-work");
+        std::fs::create_dir_all(&work).unwrap();
 
         let cfg = Config::parse(
             r#"
-[accounts.claude-alt]
+[harnesses.claude]
+[harnesses.claude-work]
 agent = "claude"
-config_dir = "~/.claude-alt"
+config_dir = "~/.claude-work"
 skills = false
 instructions = false
 "#,
         )
         .unwrap();
 
-        let env = Env::isolated(home).with_var("CLAUDE_CONFIG_DIR", alt.to_str().unwrap());
+        let env = Env::isolated(home).with_var("CLAUDE_CONFIG_DIR", work.to_str().unwrap());
         let res = resolve_targets(&cfg, &env).unwrap();
 
         assert_eq!(
@@ -583,15 +622,15 @@ instructions = false
             Some(home.join(".claude.json").as_path())
         );
         assert_eq!(
-            res.get("claude-alt").unwrap().mcp_file.as_deref(),
-            Some(alt.join(".claude.json").as_path())
+            res.get("claude-work").unwrap().mcp_file.as_deref(),
+            Some(work.join(".claude.json").as_path())
         );
-        assert!(!res.get("claude-alt").unwrap().skills_enabled);
-        assert!(!res.get("claude-alt").unwrap().instructions_enabled);
+        assert!(!res.get("claude-work").unwrap().skills_enabled);
+        assert!(!res.get("claude-work").unwrap().instructions_enabled);
         assert!(matches!(
             res.notices.as_slice(),
-            [EnvNotice::ShadowedByAccount { env_var, agent, account, .. }]
-                if env_var == "CLAUDE_CONFIG_DIR" && agent == "claude" && account == "claude-alt"
+            [EnvNotice::ShadowedByProfile { env_var, agent, profile, .. }]
+                if env_var == "CLAUDE_CONFIG_DIR" && agent == "claude" && profile == "claude-work"
         ));
     }
 
@@ -602,7 +641,7 @@ instructions = false
         let stray = home.join(".claude-work");
         std::fs::create_dir_all(&stray).unwrap();
 
-        let cfg = Config::default();
+        let cfg = Config::parse("[harnesses.claude]\n").unwrap();
         let env = Env::isolated(home).with_var("CLAUDE_CONFIG_DIR", stray.to_str().unwrap());
         let res = resolve_targets(&cfg, &env).unwrap();
 
@@ -630,22 +669,52 @@ instructions = false
     }
 
     #[test]
-    fn codex_account_derives_skills_inside_config_dir_and_keeps_agents_scan() {
+    fn smart_skills_auto_skips_native_scanners_and_honors_explicit_override() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
         let cfg = Config::parse(
             r#"
-[accounts.codex-work]
+[skills]
+source = "~/.agents/skills"
+
+[harnesses.claude]
+[harnesses.kiro]
+[harnesses.codex]
+[harnesses.opencode]
+[harnesses.pi]
+[harnesses.antigravity]
+skills = true
+"#,
+        )
+        .unwrap();
+
+        let res = resolve_targets(&cfg, &Env::isolated(home)).unwrap();
+        assert!(res.get("claude").unwrap().skills_enabled);
+        assert!(res.get("kiro").unwrap().skills_enabled);
+        // Native scanners skip redundant symlinks automatically.
+        assert!(!res.get("codex").unwrap().skills_enabled);
+        assert!(res.get("codex").unwrap().skills_auto_scanned);
+        assert!(!res.get("opencode").unwrap().skills_enabled);
+        assert!(!res.get("pi").unwrap().skills_enabled);
+        // Explicit `skills = true` forces linking even when native scan exists.
+        assert!(res.get("antigravity").unwrap().skills_enabled);
+    }
+
+    #[test]
+    fn codex_profile_derives_skills_inside_config_dir_and_keeps_agents_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let cfg = Config::parse(
+            r#"
+[harnesses.codex-work]
 agent = "codex"
 config_dir = "~/.codex-work"
 "#,
         )
         .unwrap();
 
-        let env = Env::isolated(home);
-        let res = resolve_targets(&cfg, &env).unwrap();
+        let res = resolve_targets(&cfg, &Env::isolated(home)).unwrap();
         let work = res.get("codex-work").unwrap();
-
         assert_eq!(work.skills_dir, home.join(".codex-work").join("skills"));
         assert_eq!(
             work.instructions_file.as_deref(),
@@ -666,11 +735,11 @@ config_dir = "~/.codex-work"
     }
 
     #[test]
-    fn account_matching_default_config_dir_is_rejected() {
+    fn profile_matching_default_config_dir_is_rejected() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = Config::parse(
             r#"
-[accounts.dup]
+[harnesses.dup]
 agent = "claude"
 config_dir = "~/.claude"
 "#,
@@ -686,20 +755,17 @@ config_dir = "~/.claude"
         let oc_dir = tmp.path().join(".config").join("opencode");
         std::fs::create_dir_all(&oc_dir).unwrap();
 
-        // Neither exists -> defaults to opencode.json.
         assert_eq!(
             resolve_opencode_jsonc_path(&oc_dir).unwrap(),
             oc_dir.join("opencode.json")
         );
 
-        // Only .jsonc exists -> reuses .jsonc.
         std::fs::write(oc_dir.join("opencode.jsonc"), "{}").unwrap();
         assert_eq!(
             resolve_opencode_jsonc_path(&oc_dir).unwrap(),
             oc_dir.join("opencode.jsonc")
         );
 
-        // Both exist -> conflict error.
         std::fs::write(oc_dir.join("opencode.json"), "{}").unwrap();
         let err = resolve_opencode_jsonc_path(&oc_dir).unwrap_err();
         assert_eq!(crate::classify(&err).0, Code::Conflict);
@@ -708,8 +774,9 @@ config_dir = "~/.claude"
     #[test]
     fn opencode_off_when_env_disables_scanned_paths() {
         let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config::parse("[harnesses.opencode]\n").unwrap();
         let env = Env::isolated(tmp.path()).with_var("OPENCODE_DISABLE_CLAUDE_CODE_SKILLS", "true");
-        let res = resolve_targets(&Config::default(), &env).unwrap();
+        let res = resolve_targets(&cfg, &env).unwrap();
         let oc = res.get("opencode").unwrap();
 
         assert!(
@@ -728,9 +795,8 @@ config_dir = "~/.claude"
         let shared = tmp.path().join("shared-agent");
         let cfg = Config::parse(
             r#"
-[mcp.servers.demo]
-command = "demo"
-targets = ["pi", "omp"]
+[harnesses.pi]
+[harnesses.omp]
 "#,
         )
         .unwrap();

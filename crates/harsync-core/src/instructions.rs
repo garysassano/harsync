@@ -178,15 +178,7 @@ pub fn plan_instructions(
     let mut actions = Vec::new();
     let mut active_names = BTreeSet::new();
 
-    for target_name in &instr_cfg.targets {
-        let resolved = resolution.get(target_name).ok_or_else(|| {
-            Coded::new(
-                Code::HarnessNotFound,
-                format!("instructions.targets: unknown target '{target_name}'"),
-            )
-        })?;
-        active_names.insert(resolved.name.clone());
-
+    for resolved in resolution.targets.values() {
         if !resolved.instructions_enabled {
             actions.push(InstructionAction::Disabled {
                 target: resolved.name.clone(),
@@ -199,6 +191,7 @@ pub fn plan_instructions(
             });
             continue;
         };
+        active_names.insert(resolved.name.clone());
 
         let is_owned = state.instructions.contains_key(&resolved.name);
         let has_origin = has_origin_record(backups_root, target_path);
@@ -646,7 +639,10 @@ mod tests {
             r#"
 [instructions]
 source = "~/.agents/AGENTS.md"
-targets = ["claude", "codex", "kiro"]
+
+[harnesses.claude]
+[harnesses.codex]
+[harnesses.kiro]
 "#,
         )
         .unwrap();
@@ -678,16 +674,16 @@ targets = ["claude", "codex", "kiro"]
         apply_instructions(&plan2, &mut state, &backups).unwrap();
         assert!(claude_md.is_symlink());
 
-        // Remove all three targets -> claude restores original file, codex restores foreign link, kiro is deleted!
+        // Remove all three harnesses -> claude restores original file, codex restores foreign link, kiro is deleted!
         let cfg_empty = Config::parse(
             r#"
 [instructions]
 source = "~/.agents/AGENTS.md"
-targets = []
 "#,
         )
         .unwrap();
-        let plan3 = plan_instructions(&cfg_empty, &res, &state, &backups, &env)
+        let res_empty = resolve_targets(&cfg_empty, &env).unwrap();
+        let plan3 = plan_instructions(&cfg_empty, &res_empty, &state, &backups, &env)
             .unwrap()
             .unwrap();
         let rep3 = apply_instructions(&plan3, &mut state, &backups).unwrap();
@@ -718,11 +714,11 @@ targets = []
             r#"
 [instructions]
 source = "~/.agents/AGENTS.md"
-targets = ["pi", "claude-alt"]
 
-[accounts.claude-alt]
+[harnesses.pi]
+[harnesses.claude-work]
 agent = "claude"
-config_dir = "~/.claude-alt"
+config_dir = "~/.claude-work"
 instructions = false
 "#,
         )
@@ -738,7 +734,7 @@ instructions = false
             |a| matches!(a, InstructionAction::SkipDirectory { target, .. } if target == "pi")
         ));
         assert!(plan.actions.iter().any(
-            |a| matches!(a, InstructionAction::Disabled { target } if target == "claude-alt")
+            |a| matches!(a, InstructionAction::Disabled { target } if target == "claude-work")
         ));
 
         let rep = apply_instructions(&plan, &mut state, &backups).unwrap();

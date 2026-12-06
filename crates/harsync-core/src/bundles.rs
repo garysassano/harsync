@@ -186,6 +186,7 @@ pub fn selection_fingerprint(bundle: &BundleConfig) -> String {
             "include": m.include,
             "exclude": m.exclude,
             "targets": m.targets,
+            "exclude_targets": m.exclude_targets,
         })),
     });
     canonical_value_hash(&payload)
@@ -468,16 +469,18 @@ pub fn sync_bundle(
 
     // --- Plan & apply MCP servers (desired-state comparison FIRST) ---
     let mut selected_mcp_names = BTreeSet::new();
-    let bundle_targets = bundle
+    let bundle_targets = bundle.mcp.as_ref().and_then(|m| m.targets.clone());
+    let bundle_exclude_targets = bundle
         .mcp
         .as_ref()
-        .and_then(|m| m.targets.clone())
+        .map(|m| m.exclude_targets.clone())
         .unwrap_or_default();
 
     for mcp_item in &selected_mcps {
         selected_mcp_names.insert(mcp_item.name.clone());
         let mut desired = mcp_item.server.clone();
         desired.targets = bundle_targets.clone();
+        desired.exclude_targets = bundle_exclude_targets.clone();
         let want_hash = hash_mcp_server(&desired);
 
         let existing = config
@@ -1485,7 +1488,8 @@ fn parse_plugin_mcp_json(
                 url,
                 headers,
                 bearer_token_env,
-                targets: Vec::new(),
+                targets: None,
+                exclude_targets: Vec::new(),
                 options: BTreeMap::new(),
             },
         });
@@ -1658,13 +1662,13 @@ mod tests {
     use super::*;
 
     fn make_plugin_repo(root: &Path) {
-        // Marketplace catalog pointing to aws-core and vendor-only.
+        // Marketplace catalog pointing to starter and vendor-only.
         fs::create_dir_all(root.join(".claude-plugin")).unwrap();
         fs::write(
             root.join(".claude-plugin/marketplace.json"),
             r#"{
   "plugins": [
-    {"name": "aws-core", "source": "./plugins/aws-core"},
+    {"name": "starter", "source": "./plugins/starter"},
     {"name": "vendor-only", "source": "./plugins/vendor-only"}
   ]
 }"#,
@@ -1672,36 +1676,36 @@ mod tests {
         .unwrap();
 
         // Valid Agent Plugins spec package.
-        let p = root.join("plugins/aws-core");
-        fs::create_dir_all(p.join("skills/aws-cdk")).unwrap();
-        fs::create_dir_all(p.join("skills/aws-billing")).unwrap();
+        let p = root.join("plugins/starter");
+        fs::create_dir_all(p.join("skills/code-review")).unwrap();
+        fs::create_dir_all(p.join("skills/release-notes")).unwrap();
         fs::write(
             p.join("plugin.json"),
             r#"{
   "$schema": "https://agent-plugins.org/schemas/1.0/plugin.schema.json",
-  "name": "aws-core",
+  "name": "starter",
   "version": "1.4.0"
 }"#,
         )
         .unwrap();
         fs::write(
-            p.join("skills/aws-cdk/SKILL.md"),
-            "---\nname: aws-cdk\ndescription: CDK\n---\n# CDK\n",
+            p.join("skills/code-review/SKILL.md"),
+            "---\nname: code-review\ndescription: Review\n---\n# Review\n",
         )
         .unwrap();
         fs::write(
-            p.join("skills/aws-billing/SKILL.md"),
-            "---\nname: aws-billing\ndescription: Billing\n---\n# Billing\n",
+            p.join("skills/release-notes/SKILL.md"),
+            "---\nname: release-notes\ndescription: Notes\n---\n# Notes\n",
         )
         .unwrap();
         fs::write(
             p.join("mcp.json"),
             r#"{
   "mcpServers": {
-    "aws-mcp": {
+    "docs": {
       "type": "stdio",
-      "command": "uvx",
-      "args": ["mcp-proxy-for-aws-cli==2.0.0"]
+      "command": "npx",
+      "args": ["-y", "@example/docs-mcp@1.0.0"]
     },
     "unportable": {
       "type": "stdio",
@@ -1730,7 +1734,7 @@ mod tests {
         let repo = tmp.path().join("repo");
         make_plugin_repo(&repo);
 
-        // Unrelated symlink escaping repo root must NOT fail discovery (lesson 8ebb1b2).
+        // Unrelated symlink escaping repo root must NOT fail discovery.
         #[cfg(unix)]
         {
             let outside = tmp.path().join("outside-docs");
@@ -1740,13 +1744,14 @@ mod tests {
 
         let disc =
             discover_source(repo.to_str().unwrap(), None, &Env::isolated(tmp.path())).unwrap();
-        let aws = disc.plugins.iter().find(|p| p.name == "aws-core").unwrap();
-        assert!(aws.problem.is_none());
-        assert_eq!(aws.skills.len(), 2);
-        assert_eq!(aws.mcps.len(), 1);
-        assert_eq!(aws.mcps[0].name, "aws-mcp");
+        let starter = disc.plugins.iter().find(|p| p.name == "starter").unwrap();
+        assert!(starter.problem.is_none());
+        assert_eq!(starter.skills.len(), 2);
+        assert_eq!(starter.mcps.len(), 1);
+        assert_eq!(starter.mcps[0].name, "docs");
         assert!(
-            aws.skipped
+            starter
+                .skipped
                 .iter()
                 .any(|s| s.kind == "mcp" && s.name == "unportable")
         );
@@ -1763,20 +1768,20 @@ mod tests {
     fn can_skip_fetch_requires_unchanged_selection_fingerprint() {
         let cfg = Config::parse(
             r#"
-[bundles.aws-core]
-source = "https://github.com/aws/agent-toolkit-for-aws.git"
-plugin = "aws-core"
-[bundles.aws-core.skills]
-include = ["aws-cdk"]
+[bundles.starter]
+source = "https://github.com/example/agent-plugins.git"
+plugin = "starter"
+[bundles.starter.skills]
+include = ["code-review"]
 "#,
         )
         .unwrap();
-        let bundle = &cfg.bundles["aws-core"];
+        let bundle = &cfg.bundles["starter"];
         let prev = BundleRecord {
             commit: "abc123".into(),
             version: "1.4.0".into(),
-            plugin_path: "plugins/aws-core".into(),
-            known_skills: vec!["aws-cdk".into()],
+            plugin_path: "plugins/starter".into(),
+            known_skills: vec!["code-review".into()],
             known_mcps: vec![],
             skills: BTreeMap::new(),
             mcps: BTreeMap::new(),
@@ -1793,10 +1798,10 @@ include = ["aws-cdk"]
             false
         ));
 
-        // Adding a skill to include invalidates the fast path (lesson e4c63a0)!
+        // Adding a skill to include invalidates the fast path.
         let mut edited = bundle.clone();
         edited.skills.as_mut().unwrap().include =
-            Some(vec!["aws-cdk".into(), "aws-billing".into()]);
+            Some(vec!["code-review".into(), "release-notes".into()]);
         assert!(!can_skip_fetch(
             &edited,
             &prev,
@@ -1834,15 +1839,17 @@ include = ["aws-cdk"]
             r#"
 [skills]
 source = "~/.agents/skills"
-targets = ["claude"]
 
-[bundles.aws-core]
+[harnesses.claude]
+[harnesses.pi]
+
+[bundles.starter]
 source = "{repo_str}"
-plugin = "aws-core"
-[bundles.aws-core.skills]
-include = ["aws-cdk"]
-[bundles.aws-core.mcp]
-include = ["aws-mcp"]
+plugin = "starter"
+[bundles.starter.skills]
+include = ["code-review"]
+[bundles.starter.mcp]
+include = ["docs"]
 targets = ["claude"]
 "#
         ))
@@ -1850,21 +1857,18 @@ targets = ["claude"]
         let env = Env::isolated(&home);
         let mut state = State::default();
 
-        // First unpack installs aws-cdk and aws-mcp.
-        let bundle = cfg.bundles["aws-core"].clone();
-        let r1 = sync_bundle(
-            "aws-core", &bundle, &mut cfg, &mut state, &env, false, false,
-        )
-        .unwrap();
+        // First unpack installs code-review and docs.
+        let bundle = cfg.bundles["starter"].clone();
+        let r1 = sync_bundle("starter", &bundle, &mut cfg, &mut state, &env, false, false).unwrap();
         assert!(
             r1.items
                 .iter()
                 .all(|i| i.action == BundleItemAction::Install)
         );
 
-        // User adds `pi` to BOTH bundle.mcp.targets AND mcp.servers.aws-mcp.targets (lesson 59c21e6).
+        // User adds `pi` to BOTH bundle.mcp.targets AND mcp.servers.docs.targets.
         cfg.bundles
-            .get_mut("aws-core")
+            .get_mut("starter")
             .unwrap()
             .mcp
             .as_mut()
@@ -1874,36 +1878,36 @@ targets = ["claude"]
             .as_mut()
             .unwrap()
             .servers
-            .get_mut("aws-mcp")
+            .get_mut("docs")
             .unwrap()
-            .targets = vec!["claude".into(), "pi".into()];
+            .targets = Some(vec!["claude".into(), "pi".into()]);
 
-        let bundle2 = cfg.bundles["aws-core"].clone();
+        let bundle2 = cfg.bundles["starter"].clone();
         let r2 = sync_bundle(
-            "aws-core", &bundle2, &mut cfg, &mut state, &env, false, false,
+            "starter", &bundle2, &mut cfg, &mut state, &env, false, false,
         )
         .unwrap();
         let mcp_item = r2.items.iter().find(|i| i.kind == "mcp").unwrap();
         assert_eq!(mcp_item.action, BundleItemAction::UpToDate);
 
-        // Real hand edit (`--custom-flag`) IS detected as Modified and protected!
+        // Real hand edit IS detected as Modified and protected!
         cfg.mcp
             .as_mut()
             .unwrap()
             .servers
-            .get_mut("aws-mcp")
+            .get_mut("docs")
             .unwrap()
             .args
             .push("--token=sk-user-secret".into());
         let r3 = sync_bundle(
-            "aws-core", &bundle2, &mut cfg, &mut state, &env, false, false,
+            "starter", &bundle2, &mut cfg, &mut state, &env, false, false,
         )
         .unwrap();
         let mcp_mod = r3.items.iter().find(|i| i.kind == "mcp").unwrap();
         assert_eq!(mcp_mod.action, BundleItemAction::Modified);
 
-        // Force replace in dry-run must NOT echo sk-user-secret (lesson 47539bd)!
-        let r4 = sync_bundle("aws-core", &bundle2, &mut cfg, &mut state, &env, true, true).unwrap();
+        // Force replace in dry-run must NOT echo sk-user-secret!
+        let r4 = sync_bundle("starter", &bundle2, &mut cfg, &mut state, &env, true, true).unwrap();
         let json_out = serde_json::to_string(&r4).unwrap();
         assert!(!json_out.contains("sk-user-secret"));
         assert!(json_out.contains("changed: args"));
@@ -1922,12 +1926,13 @@ targets = ["claude"]
             r#"
 [skills]
 source = "~/.agents/skills"
-targets = ["claude"]
 
-[bundles.aws-core]
+[harnesses.claude]
+
+[bundles.starter]
 source = "{repo_str}"
-plugin = "aws-core"
-[bundles.aws-core.skills]
+plugin = "starter"
+[bundles.starter.skills]
 exclude = []
 "#
         ))
@@ -1935,20 +1940,20 @@ exclude = []
         let env = Env::isolated(&home);
         let mut state = State::default();
 
-        let b = cfg.bundles["aws-core"].clone();
-        sync_bundle("aws-core", &b, &mut cfg, &mut state, &env, false, false).unwrap();
-        assert!(home.join(".agents/skills/aws-cdk/SKILL.md").is_file());
-        assert!(home.join(".agents/skills/aws-billing/SKILL.md").is_file());
+        let b = cfg.bundles["starter"].clone();
+        sync_bundle("starter", &b, &mut cfg, &mut state, &env, false, false).unwrap();
+        assert!(home.join(".agents/skills/code-review/SKILL.md").is_file());
+        assert!(home.join(".agents/skills/release-notes/SKILL.md").is_file());
 
         // Upstream adds a 3rd skill -> exclude = [] auto-installs it!
-        fs::create_dir_all(repo.join("plugins/aws-core/skills/aws-iam")).unwrap();
+        fs::create_dir_all(repo.join("plugins/starter/skills/changelog")).unwrap();
         fs::write(
-            repo.join("plugins/aws-core/skills/aws-iam/SKILL.md"),
-            "---\nname: aws-iam\n---\n",
+            repo.join("plugins/starter/skills/changelog/SKILL.md"),
+            "---\nname: changelog\n---\n",
         )
         .unwrap();
-        sync_bundle("aws-core", &b, &mut cfg, &mut state, &env, false, false).unwrap();
-        assert!(home.join(".agents/skills/aws-iam/SKILL.md").is_file());
+        sync_bundle("starter", &b, &mut cfg, &mut state, &env, false, false).unwrap();
+        assert!(home.join(".agents/skills/changelog/SKILL.md").is_file());
 
         // Explicitly including unportable `${PLUGIN_ROOT}` MCP server fails cleanly.
         let mut bad_bundle = b;
@@ -1956,10 +1961,11 @@ exclude = []
             include: Some(vec!["unportable".into()]),
             exclude: None,
             targets: Some(vec!["claude".into()]),
+            exclude_targets: Vec::new(),
         });
         assert!(
             sync_bundle(
-                "aws-core",
+                "starter",
                 &bad_bundle,
                 &mut cfg,
                 &mut state,

@@ -279,30 +279,30 @@ mod tests {
 
     #[test]
     fn toml_preserves_comments_crlf_and_avoids_growing_blank_lines() {
-        let raw = "# Top comment\r\nmodel = \"o3\"\r\n\r\n# Keep disabled server\r\n[mcp_servers.awsknowledge]\r\nurl = \"https://knowledge-mcp.global.api.aws\"\r\nenabled = false\r\n";
+        let raw = "# Top comment\r\nmodel = \"o3\"\r\n\r\n# Keep disabled server\r\n[mcp_servers.existing]\r\nurl = \"https://mcp.example.com\"\r\nenabled = false\r\n";
 
         let mut entry = NativeEntry::new();
-        entry.insert("command".into(), json!("uvx"));
-        entry.insert("args".into(), json!(["mcp-proxy-for-aws-cli==2.0.0"]));
+        entry.insert("command".into(), json!("npx"));
+        entry.insert("args".into(), json!(["-y", "@example/docs-mcp@1.0.0"]));
 
         let mut add = NativeEdits::default();
-        add.entries.insert("aws-mcp".into(), Some(entry.clone()));
+        add.entries.insert("docs".into(), Some(entry.clone()));
         let after_add = edit("codex", &["mcp_servers"], raw, &add).unwrap();
         assert!(after_add.contains("\r\n"));
         assert!(after_add.contains("# Top comment"));
         assert!(after_add.contains("# Keep disabled server"));
-        assert!(after_add.contains("[mcp_servers.aws-mcp]"));
+        assert!(after_add.contains("[mcp_servers.docs]"));
 
         // Remove then re-add should not grow trailing blank lines.
         let mut remove = NativeEdits::default();
-        remove.entries.insert("aws-mcp".into(), None);
+        remove.entries.insert("docs".into(), None);
         let after_rm = edit("codex", &["mcp_servers"], &after_add, &remove).unwrap();
         let after_readd = edit("codex", &["mcp_servers"], &after_rm, &add).unwrap();
         assert!(!after_readd.ends_with("\r\n\r\n"));
 
         let parsed = parse("codex", &["mcp_servers"], &after_readd).unwrap();
-        assert_eq!(parsed.entries["aws-mcp"], entry);
-        assert!(parsed.entries.contains_key("awsknowledge"));
+        assert_eq!(parsed.entries["docs"], entry);
+        assert!(parsed.entries.contains_key("existing"));
     }
 
     #[test]

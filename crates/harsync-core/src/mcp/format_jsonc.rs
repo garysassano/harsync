@@ -333,9 +333,9 @@ mod tests {
         "disabled": true,
       },
     },
-    "aws-mcp": {
+    "docs": {
       "type": "local",
-      "command": ["uvx", "mcp-proxy-for-aws-cli==2.0.0"],
+      "command": ["npx", "-y", "@example/docs-mcp@1.0.0"],
     },
   },
 }
@@ -343,22 +343,22 @@ mod tests {
 
         let parsed = parse("opencode", McpFormat::Jsonc, &["mcp", "servers"], raw).unwrap();
         assert!(parsed.entries.contains_key("rea"));
-        assert!(parsed.legacy_entries.contains_key("aws-mcp"));
+        assert!(parsed.legacy_entries.contains_key("docs"));
 
         let mut new_entry = NativeEntry::new();
         new_entry.insert("type".into(), json!("local"));
         new_entry.insert(
             "command".into(),
             json!([
-                "uvx",
-                "mcp-proxy-for-aws-cli==2.0.0",
+                "npx",
+                "@example/docs-mcp@1.0.0",
                 "https://example.com/mcp?a=1&b=2"
             ]),
         );
 
         let mut edits = NativeEdits::default();
-        edits.entries.insert("aws-mcp".into(), Some(new_entry));
-        edits.remove_legacy.push("aws-mcp".into());
+        edits.entries.insert("docs".into(), Some(new_entry));
+        edits.remove_legacy.push("docs".into());
 
         let updated = edit(
             "opencode",
@@ -375,7 +375,7 @@ mod tests {
 
         let after = parse("opencode", McpFormat::Jsonc, &["mcp", "servers"], &updated).unwrap();
         assert!(after.entries.contains_key("rea"));
-        assert!(after.entries.contains_key("aws-mcp"));
+        assert!(after.entries.contains_key("docs"));
         assert!(after.legacy_entries.is_empty());
     }
 

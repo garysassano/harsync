@@ -475,16 +475,7 @@ pub fn plan_skills(
     };
 
     let source_dir = expand_home(&skills_cfg.source, &env.home);
-    let mut resolved_targets: Vec<&ResolvedTarget> = Vec::new();
-    for target_name in &skills_cfg.targets {
-        let target = resolution.get(target_name).ok_or_else(|| {
-            Coded::new(
-                Code::HarnessNotFound,
-                format!("skills.targets: unknown target '{target_name}'"),
-            )
-        })?;
-        resolved_targets.push(target);
-    }
+    let resolved_targets: Vec<&ResolvedTarget> = resolution.targets.values().collect();
 
     let active_dirs: Vec<PathBuf> = resolved_targets
         .iter()
@@ -862,20 +853,17 @@ pub fn detach_skills_target(
         )
     })?;
 
-    // No-op if another enabled target in config.skills shares the same canonical folder.
-    if let Some(skills_cfg) = &config.skills {
-        for other_name in &skills_cfg.targets {
-            if let Some(other) = resolution.get(other_name)
-                && other.name != target.name
-                && other.skills_enabled
-                && same_path(&other.skills_dir, &target.skills_dir)
-            {
-                return Ok(DetachReport {
-                    shared_noop: true,
-                    removed: Vec::new(),
-                    kept: Vec::new(),
-                });
-            }
+    // No-op if another enabled harness shares the same canonical folder.
+    for other in resolution.targets.values() {
+        if other.name != target.name
+            && other.skills_enabled
+            && same_path(&other.skills_dir, &target.skills_dir)
+        {
+            return Ok(DetachReport {
+                shared_noop: true,
+                removed: Vec::new(),
+                kept: Vec::new(),
+            });
         }
     }
 
@@ -1171,7 +1159,8 @@ mod tests {
             r#"
 [skills]
 source = "~/.agents/skills"
-targets = ["claude"]
+
+[harnesses.claude]
 "#,
         )
         .unwrap();
@@ -1234,7 +1223,8 @@ targets = ["claude"]
 [skills]
 source = "~/.agents/skills"
 follow_source_links = true
-targets = ["claude"]
+
+[harnesses.claude]
 "#,
         )
         .unwrap();
@@ -1304,7 +1294,8 @@ targets = ["claude"]
             r#"
 [skills]
 source = "~/.agents/skills"
-targets = ["claude"]
+
+[harnesses.claude]
 "#,
         )
         .unwrap();
@@ -1343,7 +1334,12 @@ targets = ["claude"]
             r#"
 [skills]
 source = "~/.agents/skills"
-targets = ["claude", "opencode", "antigravity"]
+
+[harnesses.claude]
+[harnesses.opencode]
+skills = true
+[harnesses.antigravity]
+skills = true
 "#,
         )
         .unwrap();

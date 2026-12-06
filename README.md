@@ -1,6 +1,6 @@
 # harsync
 
-One desired state for every AI coding harness: keep skills, global instructions, MCP servers, multi-account profiles and plugin bundles in sync across Claude Code, Codex, OpenCode, Antigravity CLI, Kiro CLI, Pi and OMP from a single TOML file.
+One desired state for every AI coding harness: keep skills, global instructions, MCP servers, extra profiles and plugin bundles in sync across Claude Code, Codex, OpenCode, Antigravity CLI, Kiro CLI, Pi and OMP from a single TOML file.
 
 `harsync` is the third piece of a small Rust CLI trifecta:
 
@@ -10,7 +10,7 @@ One desired state for every AI coding harness: keep skills, global instructions,
 
 ## Quick start
 
-Write `~/.config/harsync/config.toml` (or pass `--config` / `$HARSYNC_CONFIG`):
+Write `~/.config/harsync/config.toml` (or pass `--config` / `$HARSYNC_CONFIG`). Declare each harness you use once under `[harnesses.<name>]` — built-in harnesses and extra profiles use the same table, and MCP servers default to every declared harness with MCP enabled:
 
 ```toml
 #:schema https://raw.githubusercontent.com/garysassano/harsync/v0.1.0/schema/config.schema.json
@@ -18,27 +18,33 @@ Write `~/.config/harsync/config.toml` (or pass `--config` / `$HARSYNC_CONFIG`):
 [skills]
 source = "~/.agents/skills"
 follow_source_links = true
-targets = ["claude", "antigravity", "kiro"]
 
 [instructions]
 source = "~/.agents/AGENTS.md"
-targets = ["claude", "codex", "opencode", "antigravity", "kiro", "pi"]
 
-[accounts.claude-alt]
+# Declare the harnesses on this machine once.
+# Harnesses that already scan ~/.agents/skills natively (codex, opencode, pi, omp)
+# skip redundant skill links automatically unless overridden with `skills = true`.
+[harnesses.claude]
+[harnesses.codex]
+[harnesses.opencode]
+[harnesses.antigravity]
+[harnesses.kiro]
+[harnesses.pi]
+
+# A second profile is just another harness entry with `agent` and `config_dir`.
+[harnesses.claude-work]
 agent = "claude"
-config_dir = "~/.claude-alt"
+config_dir = "~/.claude-work"
 skills = false
 instructions = false
 
-[mcp.servers.aws-mcp]
+# MCP servers sync to all declared harnesses with MCP enabled by default.
+# Narrow with `targets = [...]` or `exclude_targets = [...]` when needed.
+[mcp.servers.docs]
 transport = "stdio"
-command = "uvx"
-args = [
-  "mcp-proxy-for-aws-cli==2.0.0",
-  "https://aws-mcp.us-east-1.api.aws/mcp",
-  "--skip-auth",
-]
-targets = ["claude", "claude-alt", "codex", "opencode", "antigravity", "kiro", "pi", "omp"]
+command = "npx"
+args = ["-y", "@example/docs-mcp@1.0.0"]
 ```
 
 Validate the config offline:
