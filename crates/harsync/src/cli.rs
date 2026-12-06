@@ -27,7 +27,7 @@ pub struct Cli {
     pub command: Command,
 }
 
-/// Resource filter for `sync` and `diff`.
+/// Resource filter for `apply` and `diff`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Scope {
     /// Skill symlinks.
@@ -61,11 +61,11 @@ pub enum Command {
         force: bool,
     },
     /// Apply desired state across harnesses (or preview with --dry-run).
-    Sync {
+    Apply {
         /// Preview changes without writing any files.
         #[arg(long, short = 'n')]
         dry_run: bool,
-        /// Limit sync to one resource kind.
+        /// Limit apply to one resource kind.
         #[arg(long, value_enum)]
         only: Option<Scope>,
         /// Resolve a specific MCP conflict (`<target>:<name>=adopt|replace`).

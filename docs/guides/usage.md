@@ -9,19 +9,19 @@ Preview drift safely without writing any files:
 ```sh
 harsync status
 harsync diff
-harsync sync --dry-run
+harsync apply --dry-run
 ```
 
 Apply desired state across all configured harnesses:
 
 ```sh
-harsync sync
+harsync apply
 ```
 
 Limit `diff` or `sync` to one resource kind when needed:
 
 ```sh
-harsync sync --only mcp
+harsync apply --only mcp
 harsync diff --only skills
 ```
 
@@ -29,7 +29,7 @@ harsync diff --only skills
 
 `harsync` never silently overwrites unmanaged or hand-edited native entries:
 
-- If a native MCP entry conflicts with desired state, `harsync sync` stops before writing and prints the conflicting `<target>:<name>` pair. Inspect `harsync diff`, then resolve explicitly with `--resolve <target>:<name>=replace` (or `adopt` when the entry matches desired state).
+- If a native MCP entry conflicts with desired state, `harsync apply` stops before writing and prints the conflicting `<target>:<name>` pair. Inspect `harsync diff`, then resolve explicitly with `--resolve <target>:<name>=replace` (or `adopt` when the entry matches desired state).
 - If a real directory or foreign symlink collides with a skill name, pass `--force` only after confirming it is safe to replace.
 - Every native MCP file write records a bounded, entry-level backup before mutating disk:
 
@@ -82,4 +82,4 @@ harsync bundle update
 harsync bundle remove team-pack
 ```
 
-`harsync bundle update` unpacks selected skills and writes resolved bundle metadata and MCP definitions to the sibling `harsync.lock` without rewriting `config.toml`. Run `harsync sync` afterwards to fan changes out to your harnesses.
+`harsync bundle update` unpacks selected skills and writes resolved bundle metadata and MCP definitions to the sibling `harsync.lock` without rewriting `config.toml`. Run `harsync apply` afterwards to fan changes out to your harnesses.
