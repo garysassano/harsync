@@ -53,16 +53,20 @@ impl Default for Lockfile {
 pub struct LockedBundle {
     /// Source string as declared in config.
     pub source: String,
-    /// Resolved plugin name inside the source.
+    /// Resolved plugin name inside the source (empty for plain skills directory bundles).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub plugin: String,
+    /// Relative path inside the source for plain skills directory bundles (`path`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     /// Optional requested Git ref (`rev`) when locked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rev: Option<String>,
     /// Resolved Git commit SHA (empty for non-git local directories).
     #[serde(default)]
     pub commit: String,
-    /// Plugin version from `plugin.json`.
-    #[serde(default)]
+    /// Plugin version from `plugin.json` (empty for plain skills directory bundles).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub version: String,
     /// Selection fingerprint when locked.
     #[serde(default)]
@@ -404,6 +408,7 @@ options.opencode = { protocol = "2026-07-28" }
             LockedBundle {
                 source: "owner/repo".into(),
                 plugin: "pack".into(),
+                path: None,
                 rev: None,
                 commit: "abc1234".into(),
                 version: "1.0.0".into(),

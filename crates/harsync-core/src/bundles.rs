@@ -172,12 +172,13 @@ pub fn discover_source(
 }
 
 /// Computes the deterministic SHA-256 fingerprint of every selection input on
-/// `bundle` (`source`, `plugin`, `rev`, `into`, `skills`, `exclude_skills`,
+/// `bundle` (`source`, `plugin`, `path`, `rev`, `into`, `skills`, `exclude_skills`,
 /// `mcp`, `exclude_mcp`, `targets`, `exclude_targets`, `overrides`).
 pub fn selection_fingerprint(bundle: &BundleConfig) -> String {
     let payload = json!({
         "source": bundle.source,
         "plugin": bundle.plugin,
+        "path": bundle.path,
         "rev": bundle.rev,
         "into": bundle.into,
         "skills": bundle.skills,
@@ -315,27 +316,34 @@ pub fn sync_bundle(
     }
 
     let acquired = acquire_source(&bundle.source, bundle.rev.as_deref(), env)?;
-    let (plugins, _) = discover_plugins(&acquired.scan_root)?;
-
-    let plugin_name = bundle.plugin.as_deref().unwrap_or(name);
-    let plugin = plugins
-        .iter()
-        .find(|p| p.name == plugin_name)
-        .ok_or_else(|| {
-            Coded::new(
+    let (plugin, locked_plugin, locked_path) = if let Some(rel_path) = bundle.path.as_deref() {
+        let info = inspect_plain_skills_dir(name, &acquired.scan_root, rel_path)?;
+        let p = info.path.clone();
+        (info, String::new(), Some(p))
+    } else {
+        let (plugins, _) = discover_plugins(&acquired.scan_root)?;
+        let plugin_name = bundle.plugin.as_deref().unwrap_or(name);
+        let found = plugins
+            .into_iter()
+            .find(|p| p.name == plugin_name)
+            .ok_or_else(|| {
+                Coded::new(
+                    Code::ConfigInvalid,
+                    format!(
+                        "bundles.{name}: plugin '{plugin_name}' not found in {}",
+                        bundle.source
+                    ),
+                )
+            })?;
+        if let Some(problem) = &found.problem {
+            return Err(anyhow::Error::new(Coded::new(
                 Code::ConfigInvalid,
-                format!(
-                    "bundles.{name}: plugin '{plugin_name}' not found in {}",
-                    bundle.source
-                ),
-            )
-        })?;
-    if let Some(problem) = &plugin.problem {
-        return Err(anyhow::Error::new(Coded::new(
-            Code::ConfigInvalid,
-            format!("bundles.{name}: plugin '{plugin_name}' is invalid: {problem}"),
-        )));
-    }
+                format!("bundles.{name}: plugin '{plugin_name}' is invalid: {problem}"),
+            )));
+        }
+        (found, plugin_name.to_string(), None)
+    };
+    let plugin = &plugin;
 
     // Validate explicit selection lists against plugin items and skipped items.
     let selected_skills = select_bundle_skills(name, bundle, plugin)?;
@@ -546,7 +554,8 @@ pub fn sync_bundle(
             name,
             LockedBundle {
                 source: bundle.source.clone(),
-                plugin: plugin_name.to_string(),
+                plugin: locked_plugin,
+                path: locked_path,
                 rev: bundle.rev.clone(),
                 commit: acquired.commit.clone(),
                 version: plugin.version.clone(),
@@ -1183,6 +1192,101 @@ fn parse_catalog_source_path(val: &Value) -> CatalogSource {
         }
     }
     CatalogSource::Invalid
+}
+
+fn inspect_plain_skills_dir(
+    bundle_name: &str,
+    root: &Path,
+    rel_path: &str,
+) -> anyhow::Result<PluginInfo> {
+    let clean_rel = rel_path
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_string();
+    let dir = if clean_rel.is_empty() || clean_rel == "." {
+        root.to_path_buf()
+    } else {
+        root.join(&clean_rel)
+    };
+    if !dir.is_dir() {
+        return Err(anyhow::Error::new(Coded::new(
+            Code::ConfigInvalid,
+            format!("bundles.{bundle_name}: skills directory '{rel_path}' not found in repository"),
+        )));
+    }
+    ensure_inside_root(root, &dir)?;
+
+    let mut skills = Vec::new();
+    let mut skipped = Vec::new();
+
+    // Direct single-skill directory (`path` itself contains SKILL.md).
+    let direct_skill_md = dir.join("SKILL.md");
+    if fs::symlink_metadata(&direct_skill_md).is_ok_and(|m| m.file_type().is_file()) {
+        let sname = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| {
+                Coded::new(
+                    Code::ConfigInvalid,
+                    format!(
+                        "bundles.{bundle_name}: cannot infer skill name from path '{rel_path}'"
+                    ),
+                )
+            })?
+            .to_string();
+        skills.push(BundleSkillItem {
+            name: sname,
+            description: parse_frontmatter_field(&direct_skill_md, "description"),
+            source_dir: dir,
+        });
+    } else {
+        let mut children: Vec<_> = fs::read_dir(&dir)
+            .with_context(|| format!("reading {}", dir.display()))?
+            .filter_map(Result::ok)
+            .collect();
+        children.sort_by_key(|e| e.file_name());
+        for child in children {
+            let sname = child.file_name().to_string_lossy().into_owned();
+            if sname.starts_with('.') {
+                continue;
+            }
+            let sdir = child.path();
+            if ensure_inside_root(&dir, &sdir).is_err() || ensure_inside_root(root, &sdir).is_err()
+            {
+                skipped.push(SkippedItem {
+                    kind: "skill".into(),
+                    name: sname,
+                    reason: "skill path escapes repository root".into(),
+                });
+                continue;
+            }
+            let skill_md = sdir.join("SKILL.md");
+            if fs::symlink_metadata(&skill_md).is_ok_and(|m| m.file_type().is_file()) {
+                skills.push(BundleSkillItem {
+                    name: sname,
+                    description: parse_frontmatter_field(&skill_md, "description"),
+                    source_dir: sdir,
+                });
+            }
+        }
+    }
+
+    Ok(PluginInfo {
+        name: bundle_name.to_string(),
+        version: String::new(),
+        path: if clean_rel.is_empty() {
+            ".".to_string()
+        } else {
+            clean_rel
+        },
+        skills,
+        mcps: Vec::new(),
+        skipped,
+        problem: None,
+    })
 }
 
 fn inspect_plugin_dir(root: &Path, dir: &Path, rel_path: &str) -> anyhow::Result<PluginInfo> {
@@ -1950,5 +2054,88 @@ skills = ["*"]
             digest.strip_prefix("sha256:").unwrap().to_string(),
         );
         assert!(file_hashes_equal(&hashes, &legacy));
+    }
+
+    #[test]
+    fn plain_skills_directory_bundle_unpacks_locks_and_removes_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("skills-repo");
+        fs::create_dir_all(repo.join("skills/specialized/cost-estimator")).unwrap();
+        fs::write(
+            repo.join("skills/specialized/cost-estimator/SKILL.md"),
+            "---\nname: cost-estimator\ndescription: Estimate cloud costs\n---\n",
+        )
+        .unwrap();
+        fs::create_dir_all(repo.join("skills/specialized/other-skill")).unwrap();
+        fs::write(
+            repo.join("skills/specialized/other-skill/SKILL.md"),
+            "---\nname: other-skill\ndescription: Other\n---\n",
+        )
+        .unwrap();
+
+        let cfg_path = home.join(".config/harsync/config.toml");
+        fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        fs::write(
+            &cfg_path,
+            format!(
+                r#"
+[skills]
+source = "~/.agents/skills"
+
+[harnesses]
+claude = true
+
+[bundles.pricing]
+source = {:?}
+path = "skills/specialized"
+skills = ["cost-estimator"]
+"#,
+                repo.display().to_string()
+            ),
+        )
+        .unwrap();
+
+        let env = Env::isolated(&home);
+        let (cfg, _) = Config::load(&cfg_path).unwrap();
+        let mut locks = LockfileSet::load_for_config(&cfg).unwrap();
+        let mut state = State::default();
+
+        let report = sync_bundle(
+            "pricing",
+            &cfg.bundles["pricing"],
+            &cfg,
+            &mut locks,
+            &mut state,
+            &env,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.items[0].name, "cost-estimator");
+        assert!(
+            home.join(".agents/skills/cost-estimator/SKILL.md")
+                .is_file()
+        );
+        assert!(!home.join(".agents/skills/other-skill").exists());
+
+        let locked = locks.get_bundle(&cfg, "pricing").unwrap();
+        assert!(locked.plugin.is_empty());
+        assert_eq!(locked.path.as_deref(), Some("skills/specialized"));
+        assert!(
+            locked.skills["cost-estimator"]["SKILL.md"].starts_with("sha256:"),
+            "expected sha256: prefix in lockfile"
+        );
+
+        // Save lockfile and verify round-trip omits empty plugin/version keys.
+        locks.save_all().unwrap();
+        let lock_raw = fs::read_to_string(home.join(".config/harsync/harsync.lock")).unwrap();
+        assert!(lock_raw.contains("path = \"skills/specialized\""));
+        assert!(!lock_raw.contains("plugin ="));
+
+        let removed = remove_bundle("pricing", &cfg, &mut locks, &mut state, &env, false).unwrap();
+        assert_eq!(removed.len(), 1);
+        assert!(!home.join(".agents/skills/cost-estimator").exists());
     }
 }

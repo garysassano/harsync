@@ -344,6 +344,10 @@ pub struct BundleConfig {
     /// Plugin name inside the source repository (defaults to the bundle table name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin: Option<String>,
+    /// Optional relative path inside the source repository to a plain skills directory
+    /// without a `plugin.json` manifest (mutually exclusive with `plugin`, skills only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     /// Optional Git ref (branch, tag, or commit SHA) requested for this bundle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rev: Option<String>,
@@ -1157,6 +1161,34 @@ impl Config {
                     .with("bundle", name.as_str()),
                 ));
             }
+            if let Some(rel_path) = bundle.path.as_deref() {
+                if bundle.plugin.is_some() {
+                    return Err(anyhow::Error::new(
+                        Coded::new(
+                            Code::ConfigInvalid,
+                            format!("bundles.{name}: specify either `plugin` or `path`, not both"),
+                        )
+                        .with("bundle", name.as_str()),
+                    ));
+                }
+                validate_bundle_relative_path(name, rel_path)?;
+                if !bundle.mcp.is_empty()
+                    || !bundle.exclude_mcp.is_empty()
+                    || bundle.targets.is_some()
+                    || !bundle.exclude_targets.is_empty()
+                    || !bundle.overrides.is_empty()
+                {
+                    return Err(anyhow::Error::new(
+                        Coded::new(
+                            Code::ConfigInvalid,
+                            format!(
+                                "bundles.{name}: plain skills directory bundles (`path`) cannot declare MCP servers, targets, or overrides"
+                            ),
+                        )
+                        .with("bundle", name.as_str()),
+                    ));
+                }
+            }
             validate_bundle_selection(
                 name,
                 "skills",
@@ -1206,6 +1238,39 @@ impl Config {
 
         Ok(())
     }
+}
+
+fn validate_bundle_relative_path(bundle_name: &str, raw: &str) -> anyhow::Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(anyhow::Error::new(
+            Coded::new(
+                Code::ConfigInvalid,
+                format!("bundles.{bundle_name}.path must be a non-empty relative path inside the repository"),
+            )
+            .with("bundle", bundle_name),
+        ));
+    }
+    let normalized = trimmed.replace('\\', "/");
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(anyhow::Error::new(
+                    Coded::new(
+                        Code::ConfigInvalid,
+                        format!(
+                            "bundles.{bundle_name}.path '{raw}' must stay within the repository root"
+                        ),
+                    )
+                    .with("bundle", bundle_name),
+                ));
+            }
+            std::path::Component::Normal(_) | std::path::Component::CurDir => {}
+        }
+    }
+    Ok(())
 }
 
 fn validate_bundle_selection(
@@ -1686,6 +1751,31 @@ pass_env = ["TOKEN"]
         )
         .unwrap_err();
         assert_eq!(crate::classify(&err2).0, Code::ConfigInvalid);
+
+        // Plain skills directory bundle (`path`) validation.
+        let ok_plain = Config::parse(
+            r#"
+[bundles.pricing]
+source = "owner/repo"
+path = "skills/specialized/billing"
+skills = ["cost-estimator"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ok_plain.bundles["pricing"].path.as_deref(),
+            Some("skills/specialized/billing")
+        );
+
+        for bad in [
+            "[bundles.p]\nsource = \"o/r\"\nplugin = \"a\"\npath = \"skills\"\n",
+            "[bundles.p]\nsource = \"o/r\"\npath = \"../escape\"\n",
+            "[bundles.p]\nsource = \"o/r\"\npath = \"/abs/path\"\n",
+            "[bundles.p]\nsource = \"o/r\"\npath = \"skills\"\nmcp = [\"srv\"]\n",
+        ] {
+            let err = Config::parse(bad).unwrap_err();
+            assert_eq!(crate::classify(&err).0, Code::ConfigInvalid, "input: {bad}");
+        }
     }
 
     #[test]
