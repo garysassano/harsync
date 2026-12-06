@@ -15,13 +15,20 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+jiff.workspace = true
 jsonc-parser.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tokio.workspace = true
 toml.workspace = true
 toml_edit.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
 
 [dev-dependencies]
 schemars = "1.2.3"
 tempfile = "3.27.0"
+wiremock = "0.6.5"
