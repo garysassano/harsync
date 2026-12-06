@@ -40,5 +40,5 @@ Release notes live only in GitHub releases; there is no CHANGELOG.md. They are w
    git push origin vX.Y.Z
    ```
 
-5. The release workflow builds the binaries, publishes them with build provenance (GitHub records each asset's SHA-256 digest, so there is no checksum file), and uses the tag message after its first line as the release text.
-6. Verify the published release with `gh attestation verify` and `mise use github:garysassano/harsync@X.Y.Z`.
+5. The release workflow builds the binaries, publishes them with build provenance (GitHub records each asset's SHA-256 digest, so there is no checksum file), uses the tag message after its first line as the release text, and then publishes `harsync-core` and `harsync` to crates.io via Trusted Publishing (`crates-io-publishing` environment).
+6. Verify the published release with `gh attestation verify`, `mise use github:garysassano/harsync@X.Y.Z`, and `cargo binstall harsync --version X.Y.Z`.
