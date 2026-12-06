@@ -2,12 +2,6 @@
 
 One desired state for every AI coding harness: keep skills, global instructions, MCP servers, extra profiles and plugin bundles in sync across Claude Code, Codex, OpenCode, Antigravity CLI, Kiro CLI, Pi and OMP from a single human-owned TOML file.
 
-`harsync` is the third piece of a small Rust CLI trifecta:
-
-- **mise** manages tools, runtimes, environment variables and tasks.
-- **omnifob** manages cloud credentials across CLIs with agent-first safety guardrails.
-- **harsync** manages coding harnesses as desired state, smoothing out differences in config formats, paths, scanned directories and plugin layouts across vendors.
-
 ## Quick start
 
 Generate a starter `~/.config/harsync/config.toml` from the harnesses already installed on your machine (`harsync init --write`), or write one directly (override with `--config` / `$HARSYNC_CONFIG`). Declare harnesses once under `[harnesses]`, MCP servers under `[mcp.<name>]`, and bundles under `[bundles.<name>]`:

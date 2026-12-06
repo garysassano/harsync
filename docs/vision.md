@@ -11,16 +11,18 @@ AI coding harnesses — Claude Code, Codex, OpenCode, Antigravity CLI, Kiro CLI,
 
 ## The idea
 
-One desired state for every coding harness, built as the third member of a Rust CLI trifecta:
+`harsync` gives every AI coding harness one declarative desired state (`~/.config/harsync/config.toml`) and keeps each concern cleanly separated from companion developer tools:
 
-- **mise** manages tools, runtimes, environment variables and tasks (`mise.toml`).
-- **omnifob** manages cloud credentials across CLIs (`~/.config/omnifob/config.toml`).
-- **harsync** manages coding harnesses (`~/.config/harsync/config.toml`).
+- **mise** owns tools, runtimes, environment variables and tasks (`mise.toml`).
+- **omnifob** owns cloud credentials across CLIs (`~/.config/omnifob/config.toml`).
+- **harsync** owns coding harness configuration — skills, global instructions, MCP servers, extra profiles and Agent Plugins bundles (`~/.config/harsync/config.toml`).
 
-Declare your skills source, global instruction file, multi-account profiles, MCP servers and Agent Plugins bundles once. `harsync` plans every change read-only, validates all declarations and ownership checks before touching disk, edits native JSONC and TOML files surgically without clobbering comments or unmanaged settings, keeps bounded backups, and checks MCP servers live without ever printing secret values.
+Keeping those boundaries sharp means `harsync` stays small and focused: `mise` can switch per-directory profile environment variables (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`), `omnifob` can wrap credentialed MCP commands (`fob exec ...`), and `harsync` reconciles every harness's native files without overlapping either tool.
+
+Declare your skills source, global instruction file, profiles, MCP servers and Agent Plugins bundles once. `harsync` plans every change read-only (`harsync diff`), validates all declarations and ownership checks before touching disk (`harsync apply`), edits native JSONC and TOML files surgically without clobbering comments or unmanaged settings, keeps bounded backups, and checks MCP servers live without ever printing secret values.
 
 ## What it is not
 
 - Not a harness wrapper or launcher. Each harness runs natively with its own config files.
 - Not a web dashboard, plugin marketplace UI, or prompt-injection linter.
-- Not a secrets store. Static secrets live in environment variables or a dedicated store; `harsync` writes env-var references (`from_env`) and refuses plaintext credentials.
+- Not a secrets store. Static secrets live in environment variables or a dedicated store; `harsync` writes env-var references (`pass_env`, `{ from_env = "VAR" }`, `bearer_token_env`) and refuses plaintext credentials.
