@@ -43,7 +43,7 @@ Drift is always evaluated from desired state vs. live native state first; last-w
 
 ## 9. OpenCode 2 native layout only
 
-OpenCode 2 nests MCP servers under `mcp.servers.<name>` and ignores per-server fields such as `protocol` in the deprecated top-level `mcp.<name>` layout. `harsync` writes `mcp.servers.<name>` exclusively, preserves unmanaged fields, and migrates owned legacy top-level entries cleanly on sync while leaving unmanaged top-level entries alone.
+OpenCode 2 nests MCP servers under `mcp.servers.<name>` and ignores per-server fields such as `protocol` in the deprecated top-level `mcp.<name>` layout. `harsync` writes `mcp.servers.<name>` exclusively, preserves unmanaged fields, and migrates owned or adopted legacy top-level entries cleanly on apply while leaving unmanaged top-level entries alone.
 
 ## 10. Alternative MCP delivery (such as `openai/mcpfs`)
 

@@ -320,6 +320,12 @@ pub fn apply_bundle_routing_and_override(
         if let Some(tok) = &ov.bearer_token_env {
             srv.bearer_token_env = Some(tok.clone());
         }
+        for (agent, opt_map) in &ov.options {
+            let entry = srv.options.entry(agent.clone()).or_default();
+            for (k, v) in opt_map {
+                entry.insert(k.clone(), v.clone());
+            }
+        }
     } else {
         srv.targets = bundle.targets.clone();
         srv.exclude_targets = bundle.exclude_targets.clone();
@@ -375,6 +381,7 @@ mcp = ["docs"]
 [bundles.pack.overrides.docs]
 exclude_targets = ["pi"]
 pass_env = ["DOCS_KEY"]
+options.opencode = { protocol = "2026-07-28" }
 "#,
         )
         .unwrap();
@@ -413,6 +420,10 @@ pass_env = ["DOCS_KEY"]
         assert_eq!(effective["docs"].provenance, "bundle:pack");
         assert_eq!(effective["docs"].server.exclude_targets, vec!["pi"]);
         assert_eq!(effective["docs"].server.pass_env, vec!["DOCS_KEY"]);
+        assert_eq!(
+            effective["docs"].server.options["opencode"]["protocol"],
+            serde_json::json!("2026-07-28")
+        );
 
         // Collision with user [mcp.docs] fails closed.
         let mut colliding = cfg.clone();

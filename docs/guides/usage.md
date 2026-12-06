@@ -18,7 +18,7 @@ Apply desired state across all configured harnesses:
 harsync apply
 ```
 
-Limit `diff` or `sync` to one resource kind when needed:
+Limit `diff` or `apply` to one resource kind when needed:
 
 ```sh
 harsync apply --only mcp

@@ -368,7 +368,7 @@ pub struct BundleConfig {
     /// Optional target exclusion list applied to MCP servers supplied by this bundle.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_targets: Vec<String>,
-    /// Per-server routing and secret/env overrides for MCP servers supplied by this bundle.
+    /// Per-server routing, env/header, and harness-option overrides for MCP servers supplied by this bundle.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub overrides: BTreeMap<String, BundleMcpOverride>,
 }
@@ -426,6 +426,9 @@ pub struct BundleMcpOverride {
     /// Override bearer token environment variable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bearer_token_env: Option<String>,
+    /// Per-harness extra native fields (`options.<harness>.<key> = value`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
 }
 
 /// Result of checking the `#:schema` directive at the top of a config file.
