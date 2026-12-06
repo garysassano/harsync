@@ -161,10 +161,7 @@ pub struct TargetSkillsPlan {
 impl TargetSkillsPlan {
     /// Returns true if applying this target plan will mutate the filesystem.
     pub fn has_changes(&self, force: bool) -> bool {
-        if self.disabled {
-            return false;
-        }
-        self.will_create_dir
+        (!self.disabled && self.will_create_dir)
             || self.entries.iter().any(|entry| match entry {
                 SkillEntryAction::Link { .. }
                 | SkillEntryAction::Relink { .. }
@@ -494,32 +491,33 @@ pub fn plan_skills(
     let mut target_plans = Vec::new();
     let mut scope_discoveries: BTreeMap<String, Discovery> = BTreeMap::new();
     for target in &resolved_targets {
+        let owned = state.skills.get(&target.name);
         if !target.skills_enabled {
+            let entries = plan_detached_owned_prunes(&target.skills_dir, owned, &active_dirs);
             target_plans.push(TargetSkillsPlan {
                 target: target.name.clone(),
                 target_dir: target.skills_dir.clone(),
                 disabled: true,
                 prune_suppressed: false,
                 will_create_dir: false,
-                entries: Vec::new(),
+                entries,
             });
             continue;
         }
 
         let Some(target_skills_cfg) = config.skills_for_scope(&target.scope_id) else {
             // Isolated scope with no [skills] declaration: never leak root skills into it.
+            let entries = plan_detached_owned_prunes(&target.skills_dir, owned, &active_dirs);
             target_plans.push(TargetSkillsPlan {
                 target: target.name.clone(),
                 target_dir: target.skills_dir.clone(),
                 disabled: true,
                 prune_suppressed: false,
                 will_create_dir: false,
-                entries: Vec::new(),
+                entries,
             });
             continue;
         };
-
-        let owned = state.skills.get(&target.name);
         if target.scope_id == crate::config::ROOT_SCOPE {
             let plan = plan_single_target(
                 target,
@@ -556,6 +554,33 @@ pub fn plan_skills(
         }
     }
 
+    // Also prune owned skill symlinks for targets previously managed in state
+    // that were removed from `[harnesses]`.
+    for (old_target, old_owned) in &state.skills {
+        if resolution.targets.contains_key(old_target) || old_owned.is_empty() {
+            continue;
+        }
+        let Some(target_dir) = old_owned
+            .values()
+            .next()
+            .and_then(|rec| Path::new(&rec.target_path).parent())
+            .map(Path::to_path_buf)
+        else {
+            continue;
+        };
+        let entries = plan_detached_owned_prunes(&target_dir, Some(old_owned), &active_dirs);
+        if !entries.is_empty() {
+            target_plans.push(TargetSkillsPlan {
+                target: old_target.clone(),
+                target_dir,
+                disabled: true,
+                prune_suppressed: false,
+                will_create_dir: false,
+                entries,
+            });
+        }
+    }
+
     let overlaps = detect_overlaps(&resolved_targets, &source_dir);
     let name_collisions = detect_name_collisions(&discovery.skills);
 
@@ -565,6 +590,31 @@ pub fn plan_skills(
         overlaps,
         name_collisions,
     }))
+}
+
+fn plan_detached_owned_prunes(
+    target_dir: &Path,
+    owned: Option<&BTreeMap<String, SkillLinkRecord>>,
+    active_dirs: &[PathBuf],
+) -> Vec<SkillEntryAction> {
+    let Some(owned) = owned else {
+        return Vec::new();
+    };
+    if owned.is_empty() || active_dirs.iter().any(|dir| same_path(dir, target_dir)) {
+        return Vec::new();
+    }
+    let mut entries = Vec::new();
+    for name in owned.keys() {
+        let entry_path = target_dir.join(name);
+        if fs::symlink_metadata(&entry_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            entries.push(SkillEntryAction::Prune {
+                name: name.clone(),
+                reason: "owned link in disabled or auto-scanned skill target".to_string(),
+            });
+        }
+    }
+    entries.sort_by(|a, b| entry_name(a).cmp(entry_name(b)));
+    entries
 }
 
 fn plan_single_target(
@@ -786,6 +836,21 @@ pub fn apply_skills(
 
     for target_plan in &plan.targets {
         if target_plan.disabled {
+            let mut pruned_any = false;
+            for entry in &target_plan.entries {
+                if let SkillEntryAction::Prune { name, .. } = entry {
+                    let link_path = target_plan.target_dir.join(name);
+                    remove_symlink(&link_path)?;
+                    if let Some(owned) = state.skills.get_mut(&target_plan.target) {
+                        owned.remove(name);
+                    }
+                    report.pruned += 1;
+                    pruned_any = true;
+                }
+            }
+            if pruned_any || state.skills.contains_key(&target_plan.target) {
+                state.skills.remove(&target_plan.target);
+            }
             continue;
         }
         if target_plan.will_create_dir {
@@ -1392,5 +1457,59 @@ skills = true
         assert!(plan.overlaps.is_empty());
         assert_eq!(plan.name_collisions.len(), 1);
         assert_eq!(plan.name_collisions[0].frontmatter_name, "shared-name");
+    }
+
+    #[test]
+    fn switching_target_to_auto_scanned_or_disabled_prunes_owned_links_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let src = home.join(".agents").join("skills");
+        write_skill(&src, "alpha", "alpha");
+        let env = Env::isolated(home);
+        let mut state = State::default();
+
+        // Start with explicit skills = true on antigravity -> links into ~/.gemini/config/skills.
+        let cfg_on = Config::parse(
+            r#"
+[skills]
+source = "~/.agents/skills"
+
+[harnesses]
+antigravity = { skills = true }
+"#,
+        )
+        .unwrap();
+        let res_on = resolve_targets(&cfg_on, &env).unwrap();
+        let plan_on = plan_skills(&cfg_on, &res_on, &state, &env)
+            .unwrap()
+            .unwrap();
+        let rep_on = apply_skills(&plan_on, &mut state, false).unwrap();
+        assert_eq!(rep_on.linked, 1);
+
+        let agy_dir = home.join(".gemini/config/skills");
+        assert!(agy_dir.join("alpha").is_symlink());
+        fs::create_dir_all(agy_dir.join("local-only")).unwrap();
+
+        // Switch antigravity back to auto-scanned (`antigravity = true`).
+        let cfg_auto = Config::parse(
+            r#"
+[skills]
+source = "~/.agents/skills"
+
+[harnesses]
+antigravity = true
+"#,
+        )
+        .unwrap();
+        let res_auto = resolve_targets(&cfg_auto, &env).unwrap();
+        let plan_auto = plan_skills(&cfg_auto, &res_auto, &state, &env)
+            .unwrap()
+            .unwrap();
+        assert!(plan_auto.targets.iter().any(|t| t.has_changes(false)));
+        let rep_auto = apply_skills(&plan_auto, &mut state, false).unwrap();
+        assert_eq!(rep_auto.pruned, 1);
+        assert!(!agy_dir.join("alpha").exists());
+        assert!(agy_dir.join("local-only").is_dir());
+        assert!(!state.skills.contains_key("antigravity"));
     }
 }

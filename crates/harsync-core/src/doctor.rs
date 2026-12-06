@@ -298,7 +298,7 @@ pub fn run_doctor(
             });
         }
         for tp in &sp.targets {
-            if tp.disabled {
+            if tp.disabled && tp.entries.is_empty() {
                 continue;
             }
             let mut pending = 0usize;

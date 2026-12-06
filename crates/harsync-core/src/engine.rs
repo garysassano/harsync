@@ -303,6 +303,11 @@ fn project_dry_run_report(plan: &SyncPlan, force: bool) -> SyncApplyReport {
         let mut r = SkillsApplyReport::default();
         for target in &sp.targets {
             if target.disabled {
+                for entry in &target.entries {
+                    if matches!(entry, SkillEntryAction::Prune { .. }) {
+                        r.pruned += 1;
+                    }
+                }
                 continue;
             }
             for entry in &target.entries {
@@ -468,12 +473,18 @@ pub fn build_status(
                     .resolution
                     .get(&tp.target)
                     .is_some_and(|r| r.skills_auto_scanned);
+                let prunes = tp
+                    .entries
+                    .iter()
+                    .filter(|e| matches!(e, SkillEntryAction::Prune { .. }))
+                    .count();
+                let base = if is_auto { "auto-scanned" } else { "disabled" };
                 skills_by_target.insert(
                     tp.target.clone(),
-                    if is_auto {
-                        "auto-scanned".to_string()
+                    if prunes > 0 {
+                        format!("{base} ({prunes} to prune)")
                     } else {
-                        "disabled".to_string()
+                        base.to_string()
                     },
                 );
                 continue;
