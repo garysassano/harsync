@@ -327,26 +327,31 @@ mod tests {
 
     #[test]
     fn env_ignores_relative_xdg_paths() {
-        let env = Env::isolated("/home/alice")
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let xdg_cfg = tmp.path().join("xdg-config");
+        let xdg_state = tmp.path().join("xdg-state");
+
+        let env = Env::isolated(&home)
             .with_var("XDG_CONFIG_HOME", "relative/config")
             .with_var("XDG_STATE_HOME", "relative/state");
         assert_eq!(
             env.config_path(None),
-            PathBuf::from("/home/alice/.config/harsync/config.toml")
+            home.join(".config").join("harsync").join("config.toml")
         );
         assert_eq!(
             env.state_dir(),
-            PathBuf::from("/home/alice/.local/state/harsync")
+            home.join(".local").join("state").join("harsync")
         );
 
-        let abs = Env::isolated("/home/alice")
-            .with_var("XDG_CONFIG_HOME", "/etc/xdg")
-            .with_var("XDG_STATE_HOME", "/var/state");
+        let abs = Env::isolated(&home)
+            .with_var("XDG_CONFIG_HOME", xdg_cfg.to_str().unwrap())
+            .with_var("XDG_STATE_HOME", xdg_state.to_str().unwrap());
         assert_eq!(
             abs.config_path(None),
-            PathBuf::from("/etc/xdg/harsync/config.toml")
+            xdg_cfg.join("harsync").join("config.toml")
         );
-        assert_eq!(abs.state_dir(), PathBuf::from("/var/state/harsync"));
+        assert_eq!(abs.state_dir(), xdg_state.join("harsync"));
     }
 
     #[cfg(unix)]

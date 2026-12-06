@@ -716,28 +716,40 @@ targets = ["nonexistent"]
 
     #[test]
     fn fold_document_home_paths_preserves_comments_and_folds_boundaries() {
-        let raw = r#"# Leading comment stays at the top
-[skills]
-source = "/home/alice/.agents/skills" # inline comment
-targets = ["claude"]
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("alice");
+        let sibling = tmp.path().join("alice2");
+        let skills_abs = home.join(".agents").join("skills");
+        let instr_abs = home.join(".agents").join("AGENTS.md");
+        let alt_abs = home.join(".claude-alt");
+        let other_abs = sibling.join(".codex-other");
 
-[instructions]
-source = "/home/alice/.agents/AGENTS.md"
-
-[accounts.alt]
-agent = "claude"
-config_dir = "/home/alice/.claude-alt"
-
-[accounts.other]
-agent = "codex"
-config_dir = "/home/alice2/.codex-other"
-"#;
-        let folded = fold_document_home_paths(raw, Path::new("/home/alice")).unwrap();
+        let toml_path = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        let other_str = toml_path(&other_abs);
+        let raw = format!(
+            "# Leading comment stays at the top\n\
+[skills]\n\
+source = \"{}\" # inline comment\n\
+targets = [\"claude\"]\n\n\
+[instructions]\n\
+source = \"{}\"\n\n\
+[accounts.alt]\n\
+agent = \"claude\"\n\
+config_dir = \"{}\"\n\n\
+[accounts.other]\n\
+agent = \"codex\"\n\
+config_dir = \"{}\"\n",
+            toml_path(&skills_abs),
+            toml_path(&instr_abs),
+            toml_path(&alt_abs),
+            other_str
+        );
+        let folded = fold_document_home_paths(&raw, &home).unwrap();
         assert!(folded.starts_with("# Leading comment stays at the top\n"));
         assert!(folded.contains("source = \"~/.agents/skills\" # inline comment"));
         assert!(folded.contains("source = \"~/.agents/AGENTS.md\""));
         assert!(folded.contains("config_dir = \"~/.claude-alt\""));
-        assert!(folded.contains("config_dir = \"/home/alice2/.codex-other\""));
+        assert!(folded.contains(&format!("config_dir = \"{other_str}\"")));
         Config::parse(&folded).expect("folded document remains valid");
     }
 
