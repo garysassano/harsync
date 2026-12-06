@@ -118,6 +118,13 @@
             "$ref": "#/definitions/BundleMcpOverride"
           }
         },
+        "path": {
+          "description": "Optional relative path inside the source repository to a plain skills directory\nwithout a `plugin.json` manifest (mutually exclusive with `plugin`, skills only).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "plugin": {
           "description": "Plugin name inside the source repository (defaults to the bundle table name).",
           "type": [

@@ -52,3 +52,7 @@ Tools such as [openai/mcpfs](https://github.com/openai/mcpfs) project MCP server
 ## 11. Cargo's unused-manifest lints are denied
 
 Rust 1.100 stabilised Cargo's own lints (`[lints.cargo]`). The workspace denies `unused_dependencies`, `unused_workspace_dependencies` and `unused_workspace_package_fields`: they warn by default, and `RUSTFLAGS=-D warnings` in CI applies only to rustc, so a dead manifest entry would pass unseen. `unused_dependencies` does not check `[dev-dependencies]`; `cargo shear` covers those in an occasional manual sweep.
+
+## 12. Declarative plain-directory bundles instead of an imperative `install` command
+
+Standalone third-party skills published outside an Agent Plugins `plugin.json` manifest are declared under `[bundles.<name>]` with `path = "<relative-dir>"` rather than fetched via an imperative `harsync install` command. That keeps `config.toml` as the single declarative source of truth and gives plain skill directories the same `rev` pinning, `harsync.lock` `sha256:` file digests, local-edit protection, and `harsync bundle update` lifecycle as Agent Plugins bundles.
