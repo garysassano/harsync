@@ -6,6 +6,7 @@
 
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+pub mod bundles;
 pub mod config;
 pub mod harnesses;
 pub mod instructions;
