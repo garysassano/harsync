@@ -736,46 +736,53 @@ mod tests {
     fn renders_all_seven_harnesses_correctly() {
         let cfg = Config::parse(
             r#"
-[mcp.servers.aws-mcp]
-transport = "stdio"
-command = "uvx"
-args = ["mcp-proxy-for-aws-cli==2.0.0", "--skip-auth"]
-targets = ["claude", "codex", "opencode", "antigravity", "kiro", "pi", "omp"]
+[harnesses.claude]
+[harnesses.codex]
+[harnesses.opencode]
+[harnesses.antigravity]
+[harnesses.kiro]
+[harnesses.pi]
+[harnesses.omp]
 
-[mcp.servers.aws-mcp.options.opencode]
+[mcp.servers.docs]
+transport = "stdio"
+command = "npx"
+args = ["-y", "@example/docs-mcp@1.0.0"]
+
+[mcp.servers.docs.options.opencode]
 protocol = "legacy"
 "#,
         )
         .unwrap();
-        let srv = &cfg.mcp.unwrap().servers["aws-mcp"];
+        let srv = &cfg.mcp.unwrap().servers["docs"];
 
-        let claude = render_entry("claude", "aws-mcp", srv).unwrap();
+        let claude = render_entry("claude", "docs", srv).unwrap();
         assert_eq!(claude.entry["type"], json!("stdio"));
-        assert_eq!(claude.entry["command"], json!("uvx"));
+        assert_eq!(claude.entry["command"], json!("npx"));
 
-        let codex = render_entry("codex", "aws-mcp", srv).unwrap();
+        let codex = render_entry("codex", "docs", srv).unwrap();
         assert!(!codex.entry.contains_key("type"));
-        assert_eq!(codex.entry["command"], json!("uvx"));
+        assert_eq!(codex.entry["command"], json!("npx"));
 
-        let opencode = render_entry("opencode", "aws-mcp", srv).unwrap();
+        let opencode = render_entry("opencode", "docs", srv).unwrap();
         assert_eq!(opencode.entry["type"], json!("local"));
         assert_eq!(
             opencode.entry["command"],
-            json!(["uvx", "mcp-proxy-for-aws-cli==2.0.0", "--skip-auth"])
+            json!(["npx", "-y", "@example/docs-mcp@1.0.0"])
         );
         assert_eq!(opencode.entry["protocol"], json!("legacy"));
         assert!(opencode.option_hashes.contains_key("protocol"));
 
-        let agy = render_entry("antigravity", "aws-mcp", srv).unwrap();
+        let agy = render_entry("antigravity", "docs", srv).unwrap();
         assert!(!agy.entry.contains_key("type"));
 
-        let kiro = render_entry("kiro", "aws-mcp", srv).unwrap();
+        let kiro = render_entry("kiro", "docs", srv).unwrap();
         assert!(!kiro.entry.contains_key("type"));
 
-        let pi = render_entry("pi", "aws-mcp", srv).unwrap();
+        let pi = render_entry("pi", "docs", srv).unwrap();
         assert!(!pi.entry.contains_key("type"));
 
-        let omp = render_entry("omp", "aws-mcp", srv).unwrap();
+        let omp = render_entry("omp", "docs", srv).unwrap();
         assert_eq!(omp.entry["type"], json!("stdio"));
     }
 
@@ -783,11 +790,17 @@ protocol = "legacy"
     fn renders_remote_server_and_enforces_client_rules() {
         let cfg = Config::parse(
             r#"
+[harnesses.claude]
+[harnesses.codex]
+[harnesses.opencode]
+[harnesses.kiro]
+[harnesses.pi]
+[harnesses.omp]
+
 [mcp.servers.remote]
 transport = "streamable-http"
 url = "https://mcp.example.com/v1"
 bearer_token_env = "API_TOKEN"
-targets = ["claude", "codex", "opencode", "kiro", "pi", "omp"]
 "#,
         )
         .unwrap();

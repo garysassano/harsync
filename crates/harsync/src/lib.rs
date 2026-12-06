@@ -68,7 +68,7 @@ struct ConfigCheckOutput {
     schema_header: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     suggested_schema_header: Option<String>,
-    accounts: usize,
+    harnesses: usize,
     mcp_servers: usize,
     bundles: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -93,7 +93,7 @@ fn cmd_config_check(args: &Cli) -> anyhow::Result<()> {
         ok: true,
         schema_header,
         suggested_schema_header,
-        accounts: cfg.accounts.len(),
+        harnesses: cfg.harnesses.len(),
         mcp_servers: cfg.mcp.as_ref().map_or(0, |m| m.servers.len()),
         bundles: cfg.bundles.len(),
         notices: resolution.notices,
@@ -105,14 +105,14 @@ fn cmd_config_check(args: &Cli) -> anyhow::Result<()> {
         println!("OK {}", output.path);
         for notice in &output.notices {
             match notice {
-                EnvNotice::ShadowedByAccount {
+                EnvNotice::ShadowedByProfile {
                     env_var,
                     agent,
-                    account,
+                    profile,
                     default_path,
                 } => {
                     eprintln!(
-                        "note: {env_var} points at account '{account}'; '{agent}' continues syncing {}",
+                        "note: {env_var} points at profile '{profile}'; '{agent}' continues syncing {}",
                         default_path.display()
                     );
                 }

@@ -2,41 +2,12 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "additionalProperties": false,
   "definitions": {
-    "AccountConfig": {
-      "additionalProperties": false,
-      "description": "Multi-account profile targeting a second configuration directory for a harness.",
-      "properties": {
-        "agent": {
-          "description": "Built-in harness this account belongs to (`claude`, `codex`, `opencode`, `pi`, `omp`).",
-          "type": "string"
-        },
-        "config_dir": {
-          "description": "Isolated configuration directory for this account (absolute or `~/` path).",
-          "type": "string"
-        },
-        "instructions": {
-          "default": true,
-          "description": "Whether global instructions syncing is enabled for this account (defaults to `true`).",
-          "type": "boolean"
-        },
-        "skills": {
-          "default": true,
-          "description": "Whether skill syncing is enabled for this account (defaults to `true`).",
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "agent",
-        "config_dir"
-      ],
-      "type": "object"
-    },
     "BundleConfig": {
       "additionalProperties": false,
       "description": "Agent Plugins bundle declaration.",
       "properties": {
         "into": {
-          "description": "Optional subdirectory inside `skills.source` to unpack bundle skills into.",
+          "description": "Optional subdirectory inside `[skills].source` to unpack bundle skills into.",
           "type": [
             "string",
             "null"
@@ -51,7 +22,7 @@
               "type": "null"
             }
           ],
-          "description": "MCP server selection and target routing inside this bundle."
+          "description": "MCP server selection and optional target routing inside this bundle."
         },
         "plugin": {
           "description": "Plugin name inside the source repository (defaults to the bundle table name).",
@@ -83,7 +54,7 @@
     },
     "BundleMcpSelectionConfig": {
       "additionalProperties": false,
-      "description": "Bundle MCP selection and target routing.",
+      "description": "Bundle MCP selection and optional target narrowing.",
       "properties": {
         "exclude": {
           "description": "Denylist of MCP server names (`[]` selects all current and future upstream servers).",
@@ -94,6 +65,13 @@
             "array",
             "null"
           ]
+        },
+        "exclude_targets": {
+          "description": "Optional target exclusion list assigned to unpacked MCP servers.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "include": {
           "description": "Explicit allowlist of MCP server names to unpack.",
@@ -106,7 +84,7 @@
           ]
         },
         "targets": {
-          "description": "Harness and account targets assigned to unpacked MCP servers.",
+          "description": "Optional target allowlist assigned to unpacked MCP servers (omit for all MCP-enabled harnesses).",
           "items": {
             "type": "string"
           },
@@ -140,6 +118,44 @@
       ],
       "description": "Either a non-secret literal string or an environment variable reference."
     },
+    "HarnessConfig": {
+      "additionalProperties": false,
+      "description": "Declaration of one harness or extra profile under `[harnesses.<name>]`.",
+      "properties": {
+        "agent": {
+          "description": "Built-in harness type for an extra profile (for example `agent = \"claude\"`).\nOmit when `<name>` itself is a built-in harness name or alias.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "config_dir": {
+          "description": "Isolated configuration directory for an extra profile (absolute or `~/` path).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "instructions": {
+          "default": true,
+          "description": "Whether global instructions syncing is enabled for this harness (defaults to `true`).",
+          "type": "boolean"
+        },
+        "mcp": {
+          "default": true,
+          "description": "Whether MCP syncing is enabled for this harness (defaults to `true`).",
+          "type": "boolean"
+        },
+        "skills": {
+          "description": "Skill linking override: omit for automatic detection (links only when\nthe harness does not already scan `[skills].source` natively), `true` to\nalways link, or `false` to disable skill syncing for this harness.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "InstructionsConfig": {
       "additionalProperties": false,
       "description": "Single-file global instructions settings.",
@@ -147,14 +163,6 @@
         "source": {
           "description": "Source instruction file (for example `~/.agents/AGENTS.md`).",
           "type": "string"
-        },
-        "targets": {
-          "default": [],
-          "description": "Harness or account names to link the instruction file into.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
         }
       },
       "required": [
@@ -209,6 +217,13 @@
           "description": "Environment variables passed to `stdio` servers.",
           "type": "object"
         },
+        "exclude_targets": {
+          "description": "Optional list of declared harnesses to exclude from this server (mutually exclusive with `targets`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "headers": {
           "additionalProperties": {
             "$ref": "#/definitions/EnvValue"
@@ -225,12 +240,14 @@
           "type": "object"
         },
         "targets": {
-          "default": [],
-          "description": "Harness and account targets that receive this server.",
+          "description": "Optional allowlist of declared harnesses to sync this server to.\nOmit to sync to every declared harness with `mcp = true`.",
           "items": {
             "type": "string"
           },
-          "type": "array"
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "transport": {
           "anyOf": [
@@ -307,14 +324,6 @@
         "source": {
           "description": "Source directory containing skill folders (`<name>/SKILL.md`).",
           "type": "string"
-        },
-        "targets": {
-          "default": [],
-          "description": "Harness or account names to sync skill links into.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
         }
       },
       "required": [
@@ -325,18 +334,18 @@
   },
   "description": "Top-level `harsync` desired-state configuration.",
   "properties": {
-    "accounts": {
-      "additionalProperties": {
-        "$ref": "#/definitions/AccountConfig"
-      },
-      "description": "Additional harness account profiles with isolated configuration directories.",
-      "type": "object"
-    },
     "bundles": {
       "additionalProperties": {
         "$ref": "#/definitions/BundleConfig"
       },
       "description": "Unpacked Agent Plugins bundles.",
+      "type": "object"
+    },
+    "harnesses": {
+      "additionalProperties": {
+        "$ref": "#/definitions/HarnessConfig"
+      },
+      "description": "Harnesses managed on this machine (built-in harnesses and extra profiles).",
       "type": "object"
     },
     "instructions": {
@@ -348,7 +357,7 @@
           "type": "null"
         }
       ],
-      "description": "Global instruction file configuration (e.g. `AGENTS.md`)."
+      "description": "Single-file global instructions settings (for example `AGENTS.md`)."
     },
     "mcp": {
       "anyOf": [
@@ -370,7 +379,7 @@
           "type": "null"
         }
       ],
-      "description": "Skill fan-out configuration."
+      "description": "Skill fan-out source settings."
     }
   },
   "title": "Config",

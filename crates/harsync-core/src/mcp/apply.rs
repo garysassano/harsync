@@ -369,9 +369,9 @@ mod tests {
             r#"{
   // User comment
   "mcp": {
-    "aws-mcp": {
+    "docs": {
       "type": "local",
-      "command": ["uvx", "mcp-proxy-for-aws-cli==2.0.0"],
+      "command": ["npx", "-y", "@example/docs-mcp@1.0.0"],
       "protocol": "legacy"
     }
   }
@@ -385,11 +385,14 @@ mod tests {
 
         let cfg = Config::parse(
             r#"
-[mcp.servers.aws-mcp]
+[harnesses.claude]
+[harnesses.codex]
+[harnesses.opencode]
+
+[mcp.servers.docs]
 transport = "stdio"
-command = "uvx"
-args = ["mcp-proxy-for-aws-cli==2.0.0"]
-targets = ["claude", "codex", "opencode"]
+command = "npx"
+args = ["-y", "@example/docs-mcp@1.0.0"]
 "#,
         )
         .unwrap();
@@ -421,42 +424,42 @@ targets = ["claude", "codex", "opencode"]
         // Unrelated Claude preference written between preview & apply survived!
         let claude_after = fs::read_to_string(&claude_path).unwrap();
         assert!(claude_after.contains("\"lastSession\": 42"));
-        assert!(claude_after.contains("\"aws-mcp\""));
+        assert!(claude_after.contains("\"docs\""));
 
-        // OpenCode migrated to mcp.servers, removed legacy mcp.aws-mcp, AND kept `protocol: legacy` and comment!
+        // OpenCode migrated to mcp.servers, removed legacy mcp.docs, AND kept `protocol: legacy` and comment!
         let oc_after = fs::read_to_string(&oc_path).unwrap();
         assert!(oc_after.contains("// User comment"));
         let oc_parsed = parse_native("opencode", &oc_after).unwrap();
         assert!(oc_parsed.legacy_entries.is_empty());
         assert_eq!(
-            oc_parsed.entries["aws-mcp"]["protocol"],
+            oc_parsed.entries["docs"]["protocol"],
             serde_json::json!("legacy")
         );
 
-        // Hand-edit Claude's aws-mcp -> plan detects Conflict until explicit --resolve!
-        let hand_edited = claude_after.replace("mcp-proxy-for-aws-cli==2.0.0", "custom==9.9.9");
+        // Hand-edit Claude's docs entry -> plan detects Conflict until explicit --resolve!
+        let hand_edited = claude_after.replace("@example/docs-mcp@1.0.0", "custom@9.9.9");
         fs::write(&claude_path, hand_edited).unwrap();
         let conflict_plan = plan_mcp(&cfg, &res, &state, &[]).unwrap();
         assert!(conflict_plan.has_conflicts());
         assert!(apply_mcp(&conflict_plan, &store, &lock, &mut state).is_err());
 
-        // Resolve with --resolve claude:aws-mcp=replace -> succeeds!
+        // Resolve with --resolve claude:docs=replace -> succeeds!
         let resolved_plan = plan_mcp(
             &cfg,
             &res,
             &state,
-            &[ResolutionSpec::parse("claude:aws-mcp=replace").unwrap()],
+            &[ResolutionSpec::parse("claude:docs=replace").unwrap()],
         )
         .unwrap();
         assert!(!resolved_plan.has_conflicts());
         let rep2 = apply_mcp(&resolved_plan, &store, &lock, &mut state).unwrap();
         assert_eq!(rep2.updated, 1);
 
-        // Restore that last backup -> reverts claude to custom==9.9.9 while keeping lastSession!
+        // Restore that last backup -> reverts claude to custom@9.9.9 while keeping lastSession!
         let backup_id = &rep2.backup_ids[0];
         restore_mcp_backup(backup_id, &store, &lock, &mut state).unwrap();
         let reverted = fs::read_to_string(&claude_path).unwrap();
-        assert!(reverted.contains("custom==9.9.9"));
+        assert!(reverted.contains("custom@9.9.9"));
         assert!(reverted.contains("\"lastSession\": 42"));
 
         // Undeclared CLAUDE_CONFIG_DIR parks default ~/.claude.json entry instead of pruning it!

@@ -71,7 +71,10 @@ fn config_check_validates_config_and_reports_structured_errors() {
 
 [skills]
 source = "~/.agents/skills"
-targets = ["claude", "antigravity", "kiro"]
+
+[harnesses.claude]
+[harnesses.antigravity]
+[harnesses.kiro]
 "#,
     )
     .unwrap();
@@ -99,9 +102,7 @@ targets = ["claude", "antigravity", "kiro"]
     std::fs::write(
         &bad_path,
         r#"
-[skills]
-source = "~/.agents/skills"
-targets = ["unknown-harness"]
+[harnesses.unknown-harness]
 "#,
     )
     .unwrap();
@@ -123,12 +124,12 @@ targets = ["unknown-harness"]
 }
 
 #[test]
-fn config_check_reports_account_shadowing_and_env_overlap() {
+fn config_check_reports_profile_shadowing_and_undeclared_redirect() {
     let base = std::env::temp_dir().join(format!("harsync-env-test-{}", std::process::id()));
     let home = base.join("home");
-    let alt = home.join(".claude-alt");
+    let work = home.join(".claude-work");
     let stray = home.join(".claude-stray");
-    std::fs::create_dir_all(&alt).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
     std::fs::create_dir_all(&stray).unwrap();
 
     let cfg_path = base.join("config.toml");
@@ -136,20 +137,21 @@ fn config_check_reports_account_shadowing_and_env_overlap() {
         &cfg_path,
         r#"#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.1.0/schema/config.schema.json
 
-[accounts.claude-alt]
+[harnesses.claude]
+[harnesses.claude-work]
 agent = "claude"
-config_dir = "~/.claude-alt"
+config_dir = "~/.claude-work"
 skills = false
 instructions = false
 "#,
     )
     .unwrap();
 
-    // Declared account shadowing -> shadowed_by_account notice.
+    // Declared profile shadowing -> shadowed_by_profile notice.
     let shadowed = harsync_cmd()
         .env("HOME", &home)
         .env("USERPROFILE", &home)
-        .env("CLAUDE_CONFIG_DIR", &alt)
+        .env("CLAUDE_CONFIG_DIR", &work)
         .args([
             "--config",
             cfg_path.to_str().unwrap(),
@@ -165,8 +167,8 @@ instructions = false
         String::from_utf8_lossy(&shadowed.stderr)
     );
     let parsed: serde_json::Value = serde_json::from_slice(&shadowed.stdout).unwrap();
-    assert_eq!(parsed["notices"][0]["kind"], "shadowed_by_account");
-    assert_eq!(parsed["notices"][0]["account"], "claude-alt");
+    assert_eq!(parsed["notices"][0]["kind"], "shadowed_by_profile");
+    assert_eq!(parsed["notices"][0]["profile"], "claude-work");
 
     // Undeclared directory -> undeclared_redirect notice.
     let redirected = harsync_cmd()

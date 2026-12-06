@@ -8,9 +8,17 @@ All planning, validation, rendering, format-preserving editing and state managem
 
 Unlike `omnifob` (`fob`), which is typed on every cloud command, harness syncing runs occasionally (`harsync sync`, `harsync diff`, `harsync doctor`). A single 7-letter name avoids `PATH` collisions and keeps release archives simple.
 
-## 3. TOML config with JSON Schema and default tilde preservation
+## 3. Unified harness-first TOML schema (`[harnesses.<name>]`)
 
-`~/.config/harsync/config.toml` matches `mise` and `omnifob`. `schema/config.schema.json` is generated from `Config` via `schemars` (Draft 07) and parity-tested in CI so `taplo` and editors stay exact. Any programmatic edit uses `toml_edit` and folds `$HOME` back to `~/` by default so dotfile diffs stay clean.
+`~/.config/harsync/config.toml` matches `mise` and `omnifob`, with `schema/config.schema.json` generated via `schemars` (Draft 07) and parity-tested in CI.
+
+Rather than repeating target lists across `[skills]`, `[instructions]`, every MCP server and every bundle — and treating extra profiles as a separate `[accounts.*]` concept — every harness in use is declared once under `[harnesses.<name>]`:
+
+- Built-in harnesses (`[harnesses.claude]`, `[harnesses.codex]`, ...) and extra profiles (`[harnesses.claude-work]` with `agent = "claude"` and `config_dir = "~/.claude-work"`) share one uniform schema and toggle set (`skills`, `instructions`, `mcp`).
+- `skills` defaults to automatic detection: `harsync` skips creating redundant symlinks when the harness already scans `[skills].source` natively (for example Codex, OpenCode, Pi and OMP reading `~/.agents/skills`), while still allowing explicit `skills = true` or `skills = false`.
+- MCP servers and bundles default to every declared harness with `mcp = true`, with optional `targets` or `exclude_targets` overrides.
+
+Programmatic config edits use `toml_edit` and fold `$HOME` back to `~/` by default so dotfile diffs stay clean.
 
 ## 4. Unified built-in harness registry
 
@@ -27,3 +35,7 @@ Drift is always evaluated from desired state vs. live native state first; last-w
 ## 7. OpenCode 2 native layout only
 
 OpenCode 2 nests MCP servers under `mcp.servers.<name>` and ignores per-server fields such as `protocol` in the deprecated top-level `mcp.<name>` layout. `harsync` writes `mcp.servers.<name>` exclusively, preserves unmanaged fields, and migrates owned legacy top-level entries cleanly on sync while leaving unmanaged top-level entries alone.
+
+## 8. Alternative MCP delivery (such as `openai/mcpfs`)
+
+Tools such as [openai/mcpfs](https://github.com/openai/mcpfs) project MCP servers as a read-only Linux FUSE / virtio-fs filesystem (`tools/`, `resources/`, `skills/`) so agents invoke tools through standard shell commands without loading large JSON tool schemas into every turn or depending on divergent native MCP clients. `harsync` does not embed a runtime FUSE daemon, because `mcpfs` is Linux-only and orthogonal to config syncing; however, `[mcp.servers.*]` is kept portable so a future export target (generating `mcpfs` mount commands or systemd units from the same declarations) can be added cleanly without changing the core schema.

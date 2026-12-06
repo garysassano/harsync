@@ -247,21 +247,17 @@ pub fn plan_mcp(
 
     if let Some(mcp_cfg) = &config.mcp {
         for (server_name, server) in &mcp_cfg.servers {
-            for raw_target in &server.targets {
+            let effective_targets =
+                config.effective_mcp_targets(server.targets.as_deref(), &server.exclude_targets);
+            for raw_target in &effective_targets {
                 let target = resolution.get(raw_target).ok_or_else(|| {
                     Coded::new(
                         Code::HarnessNotFound,
                         format!("mcp.servers.{server_name}.targets: unknown target '{raw_target}'"),
                     )
                 })?;
-                if target.mcp_file.is_none() {
-                    return Err(anyhow::Error::new(Coded::new(
-                        Code::ConfigInvalid,
-                        format!(
-                            "mcp.servers.{server_name}.targets: '{}' does not support MCP",
-                            target.name
-                        ),
-                    )));
+                if !target.mcp_enabled || target.mcp_file.is_none() {
+                    continue;
                 }
 
                 // Enforce Pi `-`/`_` collision guard per target.

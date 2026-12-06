@@ -10,7 +10,7 @@ license = "MIT"
 repository = "https://github.com/garysassano/harsync"
 readme = "README.md"
 keywords = ["ai", "agents", "mcp", "skills", "cli"]
-rust-version = "1.94.1"
+rust-version = "1.100.1"
 
 [workspace.dependencies]
 anyhow = "1.0.105"
