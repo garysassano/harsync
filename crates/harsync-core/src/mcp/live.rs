@@ -25,8 +25,8 @@ use crate::state::{Cache, State, ToolCostEntry};
 pub const LIVE_PROTOCOL_VERSION: &str = "2026-07-28";
 /// Legacy MCP protocol version used on fallback via `initialize`.
 pub const LEGACY_PROTOCOL_VERSION: &str = "2025-11-25";
-/// Default timeout for a live MCP probe.
-pub const DEFAULT_LIVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default timeout for a live MCP probe (generous enough for `uvx`/`npx` cold starts).
+pub const DEFAULT_LIVE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Maximum concurrent live MCP probes.
 pub const LIVE_CONCURRENCY: usize = 4;
 const LIVE_GRACE: Duration = Duration::from_millis(500);
@@ -943,6 +943,22 @@ async fn probe_stdio(
     }
 }
 
+fn modern_params(client_version: &str, cursor: Option<&str>) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "_meta".into(),
+        json!({
+            "io.modelcontextprotocol/protocolVersion": LIVE_PROTOCOL_VERSION,
+            "io.modelcontextprotocol/clientInfo": { "name": "harsync", "version": client_version },
+            "io.modelcontextprotocol/clientCapabilities": {}
+        }),
+    );
+    if let Some(c) = cursor {
+        map.insert("cursor".into(), Value::String(c.to_string()));
+    }
+    Value::Object(map)
+}
+
 async fn run_stdio_protocol(
     stdin: &mut tokio::process::ChildStdin,
     stdout: &mut BufReader<tokio::process::ChildStdout>,
@@ -950,20 +966,14 @@ async fn run_stdio_protocol(
     client_version: &str,
 ) -> anyhow::Result<(LiveProbeResult, BTreeMap<String, String>)> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let discover_timeout = (timeout / 3).max(Duration::from_millis(200));
+    let discover_timeout = (timeout / 2).max(Duration::from_millis(200));
 
     // Stage 1: modern `server/discover` (2026-07-28).
     let discover_req = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "server/discover",
-        "params": {
-            "_meta": {
-                "io.modelcontextprotocol/protocolVersion": LIVE_PROTOCOL_VERSION,
-                "clientInfo": { "name": "harsync", "version": client_version },
-                "clientCapabilities": {}
-            }
-        }
+        "params": modern_params(client_version, None),
     });
     send_stdio_json(stdin, &discover_req).await?;
 
@@ -981,21 +991,38 @@ async fn run_stdio_protocol(
                         anyhow::bail!("MCP server/discover error {code}: {msg}");
                     }
                     // Fallback to legacy initialize.
-                    stdio_legacy_initialize(stdin, stdout, &mut next_id, deadline, client_version)
-                        .await?
+                    stdio_legacy_initialize(
+                        stdin,
+                        stdout,
+                        &mut next_id,
+                        deadline,
+                        client_version,
+                        false,
+                    )
+                    .await?
                 } else {
                     parse_discover_result(resp.get("result"))?
                 }
             }
             Err(_) => {
-                // Silent legacy server: fall back to `initialize`.
-                stdio_legacy_initialize(stdin, stdout, &mut next_id, deadline, client_version)
+                // Silent legacy server OR slow-starting modern server: send
+                // `initialize` while still accepting a late `server/discover` (id 1).
+                stdio_legacy_initialize(stdin, stdout, &mut next_id, deadline, client_version, true)
                     .await?
             }
         };
 
     let (tool_names, tool_hashes, tool_tokens) = if has_tools {
-        stdio_list_tools(stdin, stdout, &mut next_id, deadline).await?
+        let modern = protocol_version == LIVE_PROTOCOL_VERSION;
+        stdio_list_tools(
+            stdin,
+            stdout,
+            &mut next_id,
+            deadline,
+            modern,
+            client_version,
+        )
+        .await?
     } else {
         (Vec::new(), BTreeMap::new(), 0)
     };
@@ -1019,6 +1046,7 @@ async fn stdio_legacy_initialize(
     next_id: &mut u64,
     deadline: tokio::time::Instant,
     client_version: &str,
+    accept_late_discover: bool,
 ) -> anyhow::Result<(String, Option<String>, Option<String>, bool)> {
     let id = *next_id;
     *next_id += 1;
@@ -1034,7 +1062,20 @@ async fn stdio_legacy_initialize(
     });
     send_stdio_json(stdin, &req).await?;
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    let resp = read_stdio_response(stdout, id, remaining).await?;
+    let resp = if accept_late_discover {
+        let (got_id, val) = read_stdio_response_any(stdout, &[1, id], remaining).await?;
+        if got_id == 1 && val.get("error").is_none() {
+            return parse_discover_result(val.get("result"));
+        }
+        if got_id == 1 {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            read_stdio_response(stdout, id, rem).await?
+        } else {
+            val
+        }
+    } else {
+        read_stdio_response(stdout, id, remaining).await?
+    };
     if let Some(err) = resp.get("error") {
         let msg = err
             .get("message")
@@ -1057,6 +1098,8 @@ async fn stdio_list_tools(
     stdout: &mut BufReader<tokio::process::ChildStdout>,
     next_id: &mut u64,
     deadline: tokio::time::Instant,
+    modern: bool,
+    client_version: &str,
 ) -> anyhow::Result<(Vec<String>, BTreeMap<String, String>, usize)> {
     let mut cursor: Option<String> = None;
     let mut names = Vec::new();
@@ -1066,9 +1109,13 @@ async fn stdio_list_tools(
     for _ in 0..LIVE_MAX_PAGES {
         let id = *next_id;
         *next_id += 1;
-        let params = match &cursor {
-            Some(c) => json!({ "cursor": c }),
-            None => json!({}),
+        let params = if modern {
+            modern_params(client_version, cursor.as_deref())
+        } else {
+            match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            }
         };
         let req = json!({
             "jsonrpc": "2.0",
@@ -1112,6 +1159,15 @@ async fn read_stdio_response(
     want_id: u64,
     timeout: Duration,
 ) -> anyhow::Result<Value> {
+    let (_, val) = read_stdio_response_any(stdout, &[want_id], timeout).await?;
+    Ok(val)
+}
+
+async fn read_stdio_response_any(
+    stdout: &mut BufReader<tokio::process::ChildStdout>,
+    want_ids: &[u64],
+    timeout: Duration,
+) -> anyhow::Result<(u64, Value)> {
     tokio::time::timeout(timeout, async {
         let mut buf = Vec::new();
         loop {
@@ -1127,8 +1183,10 @@ async fn read_stdio_response(
                 // Ignore non-JSON log lines printed to stdout.
                 continue;
             };
-            if val.get("id").and_then(Value::as_u64) == Some(want_id) {
-                return Ok(val);
+            if let Some(id) = val.get("id").and_then(Value::as_u64)
+                && want_ids.contains(&id)
+            {
+                return Ok((id, val));
             }
         }
     })
@@ -1198,13 +1256,7 @@ async fn probe_http(
         "jsonrpc": "2.0",
         "id": 1,
         "method": "server/discover",
-        "params": {
-            "_meta": {
-                "io.modelcontextprotocol/protocolVersion": LIVE_PROTOCOL_VERSION,
-                "clientInfo": { "name": "harsync", "version": client_version },
-                "clientCapabilities": {}
-            }
-        }
+        "params": modern_params(client_version, None),
     });
 
     let stage1 = http_rpc(
@@ -1283,13 +1335,18 @@ async fn probe_http(
     let mut tokens = 0usize;
 
     if has_tools {
+        let modern = protocol_version == LIVE_PROTOCOL_VERSION;
         let mut cursor: Option<String> = None;
         for _ in 0..LIVE_MAX_PAGES {
             let id = next_id;
             next_id += 1;
-            let params = match &cursor {
-                Some(c) => json!({ "cursor": c }),
-                None => json!({}),
+            let params = if modern {
+                modern_params(client_version, cursor.as_deref())
+            } else {
+                match &cursor {
+                    Some(c) => json!({ "cursor": c }),
+                    None => json!({}),
+                }
             };
             let req = json!({
                 "jsonrpc": "2.0",
@@ -1580,13 +1637,15 @@ fn parse_discover_result(
     if !supported {
         anyhow::bail!("server/discover did not list {LIVE_PROTOCOL_VERSION} in supportedVersions");
     }
-    let server_name = obj
-        .get("serverInfo")
+    let server_info = obj
+        .get("_meta")
+        .and_then(|m| m.get("io.modelcontextprotocol/serverInfo"))
+        .or_else(|| obj.get("serverInfo"));
+    let server_name = server_info
         .and_then(|s| s.get("name"))
         .and_then(Value::as_str)
         .map(str::to_string);
-    let server_version = obj
-        .get("serverInfo")
+    let server_version = server_info
         .and_then(|s| s.get("version"))
         .and_then(Value::as_str)
         .map(str::to_string);
@@ -1613,13 +1672,15 @@ fn parse_initialize_result(
         .and_then(Value::as_str)
         .unwrap_or(LEGACY_PROTOCOL_VERSION)
         .to_string();
-    let server_name = obj
-        .get("serverInfo")
+    let server_info = obj
+        .get("_meta")
+        .and_then(|m| m.get("io.modelcontextprotocol/serverInfo"))
+        .or_else(|| obj.get("serverInfo"));
+    let server_name = server_info
         .and_then(|s| s.get("name"))
         .and_then(Value::as_str)
         .map(str::to_string);
-    let server_version = obj
-        .get("serverInfo")
+    let server_version = server_info
         .and_then(|s| s.get("version"))
         .and_then(Value::as_str)
         .map(str::to_string);
@@ -1921,5 +1982,102 @@ env = {{ DEMO_VALUE = "super-secret-token-value" }}
             err_msg.contains("[redacted]"),
             "unexpected err_msg: {err_msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn live_http_modern_2026_07_28_sends_meta_envelope_and_reads_server_info() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/modern"))
+            .respond_with(|req: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                let rpc_method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
+                let meta = body
+                    .get("params")
+                    .and_then(|p| p.get("_meta"))
+                    .and_then(Value::as_object);
+                let has_envelope = meta.is_some_and(|m| {
+                    m.get("io.modelcontextprotocol/protocolVersion")
+                        .and_then(Value::as_str)
+                        == Some(LIVE_PROTOCOL_VERSION)
+                        && m.contains_key("io.modelcontextprotocol/clientInfo")
+                        && m.contains_key("io.modelcontextprotocol/clientCapabilities")
+                });
+                if !has_envelope {
+                    return ResponseTemplate::new(200).set_body_json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": "missing _meta envelope keys" }
+                    }));
+                }
+                match rpc_method {
+                    "server/discover" => ResponseTemplate::new(200).set_body_json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "_meta": {
+                                "io.modelcontextprotocol/serverInfo": {
+                                    "name": "modern-server",
+                                    "version": "2.0.0"
+                                }
+                            },
+                            "supportedVersions": [LIVE_PROTOCOL_VERSION],
+                            "capabilities": { "tools": { "listChanged": false } }
+                        }
+                    })),
+                    "tools/list" => ResponseTemplate::new(200).set_body_json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [
+                                { "name": "lookup", "description": "Look up docs", "inputSchema": {"type": "object"} }
+                            ]
+                        }
+                    })),
+                    _ => ResponseTemplate::new(202),
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config::parse(&format!(
+            r#"
+[harnesses.claude]
+
+[mcp.servers.modern-srv]
+transport = "streamable-http"
+url = "{}/modern"
+"#,
+            server.uri()
+        ))
+        .unwrap();
+        let env = Env::isolated(tmp.path());
+        let res = resolve_targets(&cfg, &env).unwrap();
+        let mut state = State::default();
+        let mut cache = Cache::default();
+
+        let report = check_mcp_servers(
+            &cfg,
+            &res,
+            &mut state,
+            &mut cache,
+            &env,
+            &CheckOptions {
+                live: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(report.ok, "unexpected report: {report:?}");
+        let live = report.servers[0].live.as_ref().unwrap();
+        assert_eq!(live.protocol_version, LIVE_PROTOCOL_VERSION);
+        assert_eq!(live.server_name.as_deref(), Some("modern-server"));
+        assert_eq!(live.server_version.as_deref(), Some("2.0.0"));
+        assert_eq!(live.tool_names, vec!["lookup"]);
     }
 }

@@ -119,7 +119,7 @@ pub enum McpCommand {
         #[arg(long)]
         accept_tools: bool,
         /// Per-server live probe timeout in seconds.
-        #[arg(long, default_value_t = 10, value_name = "SECS")]
+        #[arg(long, default_value_t = 20, value_name = "SECS")]
         timeout: u64,
         /// Limit checks to specific server names.
         names: Vec<String>,

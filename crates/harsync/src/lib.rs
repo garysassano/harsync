@@ -404,32 +404,85 @@ fn cmd_status(args: &Cli) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
+    let rows: Vec<(String, &str, &str, &str)> = report
+        .harnesses
+        .iter()
+        .map(|row| {
+            let label = if row.is_profile {
+                format!("{} ({})", row.name, row.agent)
+            } else {
+                row.name.clone()
+            };
+            (
+                label,
+                row.skills.as_str(),
+                row.instructions.as_str(),
+                row.mcp.as_str(),
+            )
+        })
+        .collect();
+
+    let w_harness = rows
+        .iter()
+        .map(|r| r.0.len())
+        .max()
+        .unwrap_or(0)
+        .max("HARNESS".len())
+        + 2;
+    let w_skills = rows
+        .iter()
+        .map(|r| r.1.len())
+        .max()
+        .unwrap_or(0)
+        .max("SKILLS".len())
+        + 2;
+    let w_instr = rows
+        .iter()
+        .map(|r| r.2.len())
+        .max()
+        .unwrap_or(0)
+        .max("INSTRUCTIONS".len())
+        + 2;
+
     println!(
-        "{:<16} {:<16} {:<16} {:<18}",
-        "HARNESS", "SKILLS", "INSTRUCTIONS", "MCP"
+        "{:<w_harness$}{:<w_skills$}{:<w_instr$}MCP",
+        "HARNESS", "SKILLS", "INSTRUCTIONS"
     );
-    for row in &report.harnesses {
-        let label = if row.is_profile {
-            format!("{} ({})", row.name, row.agent)
-        } else {
-            row.name.clone()
-        };
-        println!(
-            "{:<16} {:<16} {:<16} {:<18}",
-            label, row.skills, row.instructions, row.mcp
-        );
+    for (label, skills, instr, mcp) in &rows {
+        println!("{label:<w_harness$}{skills:<w_skills$}{instr:<w_instr$}{mcp}");
     }
 
     if !report.mcp_servers.is_empty() {
+        let total_tokens: usize = report
+            .mcp_servers
+            .iter()
+            .filter_map(|s| s.cached_tokens)
+            .sum();
         println!();
-        println!("MCP servers ({}):", report.mcp_servers.len());
+        if total_tokens > 0 {
+            println!(
+                "MCP servers ({}, ~{} tokens cached):",
+                report.mcp_servers.len(),
+                total_tokens
+            );
+        } else {
+            println!("MCP servers ({}):", report.mcp_servers.len());
+        }
+        let w_name = report
+            .mcp_servers
+            .iter()
+            .map(|s| s.name.len())
+            .max()
+            .unwrap_or(0)
+            .max(12)
+            + 2;
         for srv in &report.mcp_servers {
             let cost = match (srv.cached_tools, srv.cached_tokens) {
                 (Some(tools), Some(tokens)) => format!(" [{tools} tools, ~{tokens} tokens]"),
                 _ => String::new(),
             };
             println!(
-                "  {:<18} {:<16} targets={}{}",
+                "  {:<w_name$}{:<17}targets={}{}",
                 srv.name,
                 srv.transport,
                 srv.targets.join(","),
