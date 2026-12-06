@@ -26,7 +26,7 @@ use crate::skills::{SkillEntryAction, SkillsApplyReport, SkillsPlan, apply_skill
 use crate::state::{State, StateStore};
 use crate::{Code, Coded};
 
-/// Resource subset filter for `sync` and `diff`.
+/// Resource subset filter for `apply` and `diff`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResourceScope {

@@ -116,9 +116,10 @@ mcp = ["pack-srv"]
 [bundles.team-pack.overrides.pack-srv]
 exclude_targets = ["claude-work"]
 pass_env = ["PACK_TOKEN"]
+options.opencode = { protocol = "2026-07-28" }
 ```
 
 - `skills` and `mcp` are monomorphic lists of item names. Omitting either selects none of that kind; `["*"]` selects all current and future upstream items, optionally paired with `exclude_skills = [...]` or `exclude_mcp = [...]`.
-- `targets` / `exclude_targets` on `[bundles.<name>]` set default routing for all MCP servers supplied by the bundle; `[bundles.<name>.overrides.<server>]` overrides routing (`targets`, `exclude_targets`) or env/headers (`pass_env`, `env`, `headers`, `bearer_token_env`) for one bundled server.
+- `targets` / `exclude_targets` on `[bundles.<name>]` set default routing for all MCP servers supplied by the bundle; `[bundles.<name>.overrides.<server>]` overrides routing (`targets`, `exclude_targets`), env/headers (`pass_env`, `env`, `headers`, `bearer_token_env`), or per-harness extra native fields (`options.<harness>`) for one bundled server.
 - `harsync bundle update` writes resolved commits, skill file digests, and full resolved MCP server definitions to a sibling `harsync.lock` next to the declaring config file (`~/.config/harsync/harsync.lock` or `~/git-acme/harsync.lock`) so upstream MCP changes are reviewable in version control without ever modifying `config.toml`.
 - A user `[mcp.<name>]` entry colliding with a bundle MCP server fails closed with an error naming both sources. Locally modified unpacked skills are protected from overwrite or removal unless `--force` is passed.

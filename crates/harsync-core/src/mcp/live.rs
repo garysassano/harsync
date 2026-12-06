@@ -610,7 +610,7 @@ fn run_static_checks(
                     level: FindingLevel::Info,
                     check: "sync".into(),
                     target: Some(change.target.clone()),
-                    message: "in sync (will be adopted on next sync)".into(),
+                    message: "in sync (will be adopted on next apply)".into(),
                 }),
                 McpChangeKind::Add | McpChangeKind::Update | McpChangeKind::Remove => {
                     findings.push(CheckFinding {
@@ -1244,7 +1244,7 @@ async fn probe_http(
         url,
         &base_headers,
         &mut session_id,
-        protocol_header.as_deref(),
+        Some(LIVE_PROTOCOL_VERSION),
         "server/discover",
         &discover_req,
         Some(1),
@@ -1449,11 +1449,29 @@ async fn http_rpc(
             .and_then(extract_resource_metadata);
         return Ok(HttpRpcOutcome::Unauthorized(meta));
     }
+    if status == reqwest::StatusCode::BAD_REQUEST {
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let text = resp.text().await.unwrap_or_default();
+        let parsed = if content_type.starts_with("text/event-stream") {
+            want_id.and_then(|id| parse_sse_response(&text, id).ok())
+        } else {
+            serde_json::from_str::<Value>(&text).ok()
+        };
+        if let Some(val) = parsed
+            && val.get("error").is_some()
+        {
+            return Ok(HttpRpcOutcome::Response(val));
+        }
+        return Ok(HttpRpcOutcome::FallbackStatus);
+    }
     if matches!(
         status,
-        reqwest::StatusCode::BAD_REQUEST
-            | reqwest::StatusCode::NOT_FOUND
-            | reqwest::StatusCode::METHOD_NOT_ALLOWED
+        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
     ) {
         return Ok(HttpRpcOutcome::FallbackStatus);
     }
@@ -1974,6 +1992,18 @@ env = {{ DEMO_VALUE = "super-secret-token-value" }}
                 let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
                 let rpc_method = body.get("method").and_then(Value::as_str).unwrap_or("");
                 let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
+                let proto_hdr = req
+                    .headers
+                    .get("mcp-protocol-version")
+                    .and_then(|v| v.to_str().ok());
+                let method_hdr = req.headers.get("mcp-method").and_then(|v| v.to_str().ok());
+                if proto_hdr != Some(LIVE_PROTOCOL_VERSION) || method_hdr != Some(rpc_method) {
+                    return ResponseTemplate::new(400).set_body_json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32020, "message": "HeaderMismatch" }
+                    }));
+                }
                 let meta = body
                     .get("params")
                     .and_then(|p| p.get("_meta"))
@@ -2059,5 +2089,70 @@ url = "{}/modern"
         assert_eq!(live.server_name.as_deref(), Some("modern-server"));
         assert_eq!(live.server_version.as_deref(), Some("2.0.0"));
         assert_eq!(live.tool_names, vec!["lookup"]);
+    }
+
+    #[tokio::test]
+    async fn live_http_400_modern_error_does_not_fall_back_to_legacy() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/strict-modern"))
+            .respond_with(|req: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                let rpc_method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
+                if rpc_method == "initialize" {
+                    panic!("strict modern 400 error must not fall back to legacy initialize");
+                }
+                ResponseTemplate::new(400).set_body_json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32020, "message": "HeaderMismatch" }
+                }))
+            })
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config::parse(&format!(
+            r#"
+[harnesses.claude]
+
+[mcp.strict-srv]
+transport = "streamable-http"
+url = "{}/strict-modern"
+"#,
+            server.uri()
+        ))
+        .unwrap();
+        let env = Env::isolated(tmp.path());
+        let res = resolve_targets(&cfg, &env).unwrap();
+        let mut state = State::default();
+        let mut cache = Cache::default();
+
+        let report = check_mcp_servers(
+            &cfg,
+            &res,
+            &mut state,
+            &mut cache,
+            &env,
+            &CheckOptions {
+                live: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(!report.ok);
+        let msg = report.servers[0]
+            .findings
+            .iter()
+            .find(|f| f.check == "live")
+            .expect("live error finding")
+            .message
+            .as_str();
+        assert!(msg.contains("-32020"), "unexpected msg: {msg}");
+        assert!(msg.contains("HeaderMismatch"), "unexpected msg: {msg}");
     }
 }

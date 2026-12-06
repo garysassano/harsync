@@ -112,7 +112,7 @@
           }
         },
         "overrides": {
-          "description": "Per-server routing and secret/env overrides for MCP servers supplied by this bundle.",
+          "description": "Per-server routing, env/header, and harness-option overrides for MCP servers supplied by this bundle.",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/definitions/BundleMcpOverride"
@@ -189,6 +189,14 @@
           "type": "object",
           "additionalProperties": {
             "$ref": "#/definitions/EnvValue"
+          }
+        },
+        "options": {
+          "description": "Per-harness extra native fields (`options.<harness>.<key> = value`).",
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": true
           }
         },
         "pass_env": {
