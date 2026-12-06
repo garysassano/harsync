@@ -3,13 +3,14 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use harsync_core::engine::ResourceScope;
 
 /// Top-level `harsync` CLI.
 #[derive(Debug, Parser)]
 #[command(
     name = "harsync",
     version,
-    about = "One desired state for every AI coding harness: sync skills, global instructions, MCP servers, accounts and bundles",
+    about = "One desired state for every AI coding harness: sync skills, global instructions, MCP servers, profiles and bundles",
     after_help = "Config: --config, $HARSYNC_CONFIG or ~/.config/harsync/config.toml"
 )]
 pub struct Cli {
@@ -37,9 +38,28 @@ pub enum Scope {
     Mcp,
 }
 
+impl From<Scope> for ResourceScope {
+    fn from(value: Scope) -> Self {
+        match value {
+            Scope::Skills => Self::Skills,
+            Scope::Instructions => Self::Instructions,
+            Scope::Mcp => Self::Mcp,
+        }
+    }
+}
+
 /// Top-level subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Detect installed harnesses and generate a starter config.toml.
+    Init {
+        /// Write the starter config to disk instead of printing to stdout.
+        #[arg(long)]
+        write: bool,
+        /// Overwrite an existing config file when used with --write.
+        #[arg(long)]
+        force: bool,
+    },
     /// Apply desired state across harnesses (or preview with --dry-run).
     Sync {
         /// Preview changes without writing any files.
@@ -67,7 +87,7 @@ pub enum Command {
     Doctor,
     /// List built-in harnesses and their verified native paths.
     Harnesses,
-    /// Inspect and manage MCP servers and backups.
+    /// Inspect, check, export and restore MCP servers and backups.
     Mcp {
         /// MCP subcommand.
         #[command(subcommand)]
@@ -98,7 +118,15 @@ pub enum McpCommand {
         /// Accept changed or added tool definitions as the new pin baseline (requires --live).
         #[arg(long)]
         accept_tools: bool,
+        /// Per-server live probe timeout in seconds.
+        #[arg(long, default_value_t = 10, value_name = "SECS")]
+        timeout: u64,
         /// Limit checks to specific server names.
+        names: Vec<String>,
+    },
+    /// Export configured MCP servers as standard portable mcp.json (`{"mcpServers": {...}}`).
+    Export {
+        /// Limit export to specific server names.
         names: Vec<String>,
     },
     /// List or restore entry-level MCP backups.

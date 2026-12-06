@@ -313,6 +313,68 @@ pub fn fold_document_home_paths(raw: &str, home: &Path) -> anyhow::Result<String
     Ok(doc.to_string())
 }
 
+/// Applies surgical `[mcp.servers.<name>]` additions/updates/removals and
+/// optional `[bundles.<name>]` removal to a raw TOML configuration document,
+/// preserving surrounding comments, `#:schema` directives, and `~/` path folding.
+pub fn apply_bundle_config_edits(
+    raw: &str,
+    mcp_updates: &BTreeMap<String, Option<McpServerConfig>>,
+    remove_bundle: Option<&str>,
+    home: &Path,
+) -> anyhow::Result<String> {
+    let mut doc: toml_edit::DocumentMut = raw.parse().context("parsing TOML config for update")?;
+
+    if !mcp_updates.is_empty() {
+        let has_inserts = mcp_updates.values().any(Option::is_some);
+        if has_inserts {
+            if !doc.contains_key("mcp") {
+                let mut t = toml_edit::Table::new();
+                t.set_implicit(true);
+                doc.insert("mcp", toml_edit::Item::Table(t));
+            }
+            if let Some(mcp_table) = doc.get_mut("mcp").and_then(|i| i.as_table_mut())
+                && !mcp_table.contains_key("servers")
+            {
+                let mut t = toml_edit::Table::new();
+                t.set_implicit(true);
+                mcp_table.insert("servers", toml_edit::Item::Table(t));
+            }
+        }
+
+        if let Some(servers_table) = doc
+            .get_mut("mcp")
+            .and_then(|i| i.as_table_mut())
+            .and_then(|m| m.get_mut("servers"))
+            .and_then(|s| s.as_table_mut())
+        {
+            for (name, maybe_srv) in mcp_updates {
+                match maybe_srv {
+                    Some(srv) => {
+                        let rendered = toml::to_string(srv).with_context(|| {
+                            format!("serializing MCP server '{name}' for config update")
+                        })?;
+                        let sub: toml_edit::DocumentMut = rendered
+                            .parse()
+                            .context("parsing rendered MCP server TOML")?;
+                        servers_table.insert(name, toml_edit::Item::Table(sub.as_table().clone()));
+                    }
+                    None => {
+                        servers_table.remove(name);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(bundle_name) = remove_bundle
+        && let Some(bundles) = doc.get_mut("bundles").and_then(|i| i.as_table_mut())
+    {
+        bundles.remove(bundle_name);
+    }
+
+    fold_document_home_paths(&doc.to_string(), home)
+}
+
 fn fold_table_string(doc: &mut toml_edit::DocumentMut, path: &[&str], home: &Path) {
     let Some((&leaf, parents)) = path.split_last() else {
         return;

@@ -137,6 +137,78 @@ pub struct McpCheckReport {
     pub cache_changed: bool,
 }
 
+/// Runs offline static MCP checks synchronously (no network or child processes).
+pub fn check_mcp_static(
+    config: &Config,
+    resolution: &Resolution,
+    state: &State,
+    env: &Env,
+    names: &[String],
+) -> anyhow::Result<McpCheckReport> {
+    let Some(mcp_cfg) = &config.mcp else {
+        if let Some(first) = names.first() {
+            return Err(anyhow::Error::new(
+                crate::Coded::new(
+                    crate::Code::ConfigInvalid,
+                    format!("unknown MCP server '{first}'"),
+                )
+                .with("server", first.as_str()),
+            ));
+        }
+        return Ok(McpCheckReport {
+            servers: Vec::new(),
+            ok: true,
+            pins_changed: false,
+            cache_changed: false,
+        });
+    };
+
+    let filter: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+    for requested in &filter {
+        if !mcp_cfg.servers.contains_key(*requested) {
+            return Err(anyhow::Error::new(
+                crate::Coded::new(
+                    crate::Code::ConfigInvalid,
+                    format!("unknown MCP server '{requested}'"),
+                )
+                .with("server", *requested),
+            ));
+        }
+    }
+
+    let sync_plan = plan_mcp(config, resolution, state, &[]).ok();
+    let mut servers = Vec::new();
+    for (name, server) in &mcp_cfg.servers {
+        if !filter.is_empty() && !filter.contains(name.as_str()) {
+            continue;
+        }
+        let mut findings = Vec::new();
+        run_static_checks(
+            config,
+            name,
+            server,
+            resolution,
+            sync_plan.as_ref(),
+            env,
+            &mut findings,
+        );
+        let ok = !findings.iter().any(|f| f.level == FindingLevel::Error);
+        servers.push(ServerCheckReport {
+            name: name.clone(),
+            ok,
+            findings,
+            live: None,
+        });
+    }
+    let ok = servers.iter().all(|s| s.ok);
+    Ok(McpCheckReport {
+        servers,
+        ok,
+        pins_changed: false,
+        cache_changed: false,
+    })
+}
+
 /// Runs static checks (and optional live probes) across configured MCP servers.
 pub async fn check_mcp_servers(
     config: &Config,
@@ -147,6 +219,15 @@ pub async fn check_mcp_servers(
     opts: &CheckOptions,
 ) -> anyhow::Result<McpCheckReport> {
     let Some(mcp_cfg) = &config.mcp else {
+        if let Some(first) = opts.names.first() {
+            return Err(anyhow::Error::new(
+                crate::Coded::new(
+                    crate::Code::ConfigInvalid,
+                    format!("unknown MCP server '{first}'"),
+                )
+                .with("server", first.as_str()),
+            ));
+        }
         return Ok(McpCheckReport {
             servers: Vec::new(),
             ok: true,

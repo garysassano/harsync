@@ -34,6 +34,7 @@ const HOST_HOME_VARS: &[&str] = &[
     "XDG_CACHE_HOME",
     "GIT_CONFIG_GLOBAL",
     "HARSYNC_CONFIG",
+    "HARSYNC_STATE_DIR",
 ];
 
 fn harsync_cmd() -> Command {
@@ -187,6 +188,280 @@ instructions = false
     assert!(redirected.status.success());
     let parsed: serde_json::Value = serde_json::from_slice(&redirected.stdout).unwrap();
     assert_eq!(parsed["notices"][0]["kind"], "undeclared_redirect");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn init_generates_and_writes_starter_config_and_refuses_overwrite_without_force() {
+    let base = std::env::temp_dir().join(format!("harsync-init-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let home = base.join("home");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::create_dir_all(home.join(".codex")).unwrap();
+    std::fs::create_dir_all(home.join(".agents/skills")).unwrap();
+    std::fs::write(home.join(".agents/AGENTS.md"), "# Global\n").unwrap();
+
+    let cfg_path = home.join(".config/harsync/config.toml");
+
+    // 1. Write starter config.
+    let write_out = harsync_cmd()
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["init", "--write", "--json"])
+        .output()
+        .expect("run init --write");
+    assert!(
+        write_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&write_out.stderr)
+    );
+    assert!(cfg_path.is_file());
+    let written_json: serde_json::Value = serde_json::from_slice(&write_out.stdout).unwrap();
+    assert_eq!(written_json["written"], true);
+
+    // 2. Generated config passes `harsync config check`.
+    let check_out = harsync_cmd()
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["config", "check", "--json"])
+        .output()
+        .expect("run config check on generated config");
+    assert!(
+        check_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+    let check_json: serde_json::Value = serde_json::from_slice(&check_out.stdout).unwrap();
+    assert_eq!(check_json["ok"], true);
+    assert_eq!(check_json["schema_header"], "current");
+
+    // 3. Second --write without --force fails with conflict.
+    let dup = harsync_cmd()
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["init", "--write"])
+        .output()
+        .expect("run duplicate init --write");
+    assert!(!dup.status.success());
+    let stderr = String::from_utf8_lossy(&dup.stderr);
+    assert!(stderr.contains("\"code\":\"conflict\""), "stderr: {stderr}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn end_to_end_sync_diff_status_doctor_export_backups_and_bundles() {
+    let base = std::env::temp_dir().join(format!("harsync-e2e-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let state_dir = base.join("state");
+    let bundle_dir = base.join("local-bundle");
+
+    // Seed global skills & instructions.
+    std::fs::create_dir_all(home.join(".agents/skills/my-skill")).unwrap();
+    std::fs::write(
+        home.join(".agents/skills/my-skill/SKILL.md"),
+        "---\nname: my-skill\n---\n# My Skill\n",
+    )
+    .unwrap();
+    std::fs::write(home.join(".agents/AGENTS.md"), "# Global Instructions\n").unwrap();
+
+    // Seed an existing OpenCode JSONC file with a comment to confirm preservation.
+    std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
+    std::fs::write(
+        home.join(".config/opencode/opencode.jsonc"),
+        "// Keep this comment\n{\n  \"theme\": \"dark\"\n}\n",
+    )
+    .unwrap();
+
+    // Seed a local Agent Plugins bundle.
+    std::fs::create_dir_all(bundle_dir.join("skills/bundled-skill")).unwrap();
+    std::fs::write(
+        bundle_dir.join("plugin.json"),
+        r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"demo-pack","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        bundle_dir.join("skills/bundled-skill/SKILL.md"),
+        "---\nname: bundled-skill\n---\n# Bundled\n",
+    )
+    .unwrap();
+    std::fs::write(
+        bundle_dir.join("mcp.json"),
+        r#"{"mcpServers":{"pack-srv":{"command":"/bin/sh","args":["-c","true"]}}}"#,
+    )
+    .unwrap();
+
+    let cfg_path = base.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.1.0/schema/config.schema.json
+
+# User comment preserved across bundle updates
+[skills]
+source = "~/.agents/skills"
+
+[instructions]
+source = "~/.agents/AGENTS.md"
+
+[harnesses.claude]
+[harnesses.codex]
+[harnesses.opencode]
+[harnesses.claude-work]
+agent = "claude"
+config_dir = "~/.claude-work"
+
+[mcp.servers.docs]
+command = "/bin/sh"
+args = ["-c", "true"]
+env = {{ DOCS_API_KEY = {{ from_env = "DOCS_API_KEY" }} }}
+
+[bundles.demo-pack]
+source = {:?}
+
+[bundles.demo-pack.skills]
+exclude = []
+
+[bundles.demo-pack.mcp]
+exclude = []
+"#,
+            bundle_dir.display().to_string()
+        ),
+    )
+    .unwrap();
+
+    let run = |args: &[&str], extra_env: &[(&str, &str)]| {
+        let mut cmd = harsync_cmd();
+        cmd.env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("HARSYNC_CONFIG", &cfg_path)
+            .env("HARSYNC_STATE_DIR", &state_dir)
+            .env("DOCS_API_KEY", "test-key-value")
+            // Prove plain `claude` stays on ~/.claude even when CLAUDE_CONFIG_DIR points at profile!
+            .env("CLAUDE_CONFIG_DIR", home.join(".claude-work"));
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.args(args).output().expect("run harsync")
+    };
+
+    // 1. Discover local bundle.
+    let disc = run(
+        &["bundle", "discover", bundle_dir.to_str().unwrap(), "--json"],
+        &[],
+    );
+    assert!(
+        disc.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&disc.stderr)
+    );
+    let disc_json: serde_json::Value = serde_json::from_slice(&disc.stdout).unwrap();
+    assert_eq!(disc_json["plugins"][0]["name"], "demo-pack");
+
+    // 2. Update bundle (unpacks skill + inserts [mcp.servers.pack-srv] preserving comment).
+    let b_up = run(&["bundle", "update", "--json"], &[]);
+    assert!(
+        b_up.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&b_up.stderr)
+    );
+    assert!(home.join(".agents/skills/bundled-skill/SKILL.md").is_file());
+    let updated_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(updated_cfg.contains("# User comment preserved across bundle updates"));
+    assert!(updated_cfg.contains("[mcp.servers.pack-srv]"));
+
+    // 3. Dry-run sync leaves native targets untouched.
+    let dry = run(&["sync", "--dry-run", "--json"], &[]);
+    assert!(
+        dry.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    assert!(!home.join(".claude/skills/my-skill").exists());
+
+    // 4. Real sync links skills, instructions, and MCP configs across all harnesses + profile.
+    let sync = run(&["sync", "--json"], &[]);
+    assert!(
+        sync.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&sync.stderr)
+    );
+    assert!(home.join(".claude/skills/my-skill").is_symlink());
+    assert!(home.join(".claude/skills/bundled-skill").is_symlink());
+    assert!(home.join(".claude-work/skills/my-skill").is_symlink());
+    // Codex natively scans ~/.agents/skills so harsync auto-skips redundant links.
+    assert!(!home.join(".codex/skills/my-skill").exists());
+    assert!(home.join(".claude/CLAUDE.md").is_symlink());
+    assert!(home.join(".claude-work/CLAUDE.md").is_symlink());
+    assert!(home.join(".codex/AGENTS.md").is_symlink());
+
+    // OpenCode JSONC comment survived!
+    let oc = std::fs::read_to_string(home.join(".config/opencode/opencode.jsonc")).unwrap();
+    assert!(oc.contains("// Keep this comment"));
+    assert!(oc.contains("{env:DOCS_API_KEY}"));
+
+    // 5. Diff reports zero changes after sync.
+    let diff = run(&["diff", "--json"], &[]);
+    assert!(diff.status.success());
+    let diff_json: serde_json::Value = serde_json::from_slice(&diff.stdout).unwrap();
+    assert_eq!(diff_json["has_changes"], false);
+
+    // 6. Status shows auto-scanned for codex and synced counts for claude + profile.
+    let status = run(&["status", "--json"], &[]);
+    assert!(status.status.success());
+    let status_json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    let harnesses = status_json["harnesses"].as_array().unwrap();
+    let codex_row = harnesses.iter().find(|h| h["name"] == "codex").unwrap();
+    assert_eq!(codex_row["skills"], "auto-scanned");
+
+    // 7. Doctor passes cleanly with zero errors.
+    let doctor = run(&["doctor", "--json"], &[]);
+    assert!(
+        doctor.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&doctor.stdout),
+        String::from_utf8_lossy(&doctor.stderr)
+    );
+    let doc_json: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(doc_json["ok"], true);
+    assert_eq!(doc_json["errors"], 0);
+
+    // 8. MCP export outputs standard portable mcp.json with ${VAR} refs.
+    let export = run(&["mcp", "export", "docs"], &[]);
+    assert!(export.status.success());
+    let exp_json: serde_json::Value = serde_json::from_slice(&export.stdout).unwrap();
+    assert_eq!(
+        exp_json["mcpServers"]["docs"]["env"]["DOCS_API_KEY"],
+        "${DOCS_API_KEY}"
+    );
+
+    // 9. MCP backups list & restore works.
+    let backups = run(&["mcp", "backups", "list", "--json"], &[]);
+    assert!(backups.status.success());
+    let bk_json: serde_json::Value = serde_json::from_slice(&backups.stdout).unwrap();
+    let first_id = bk_json[0]["id"].as_str().expect("at least one MCP backup");
+    let restore = run(&["mcp", "backups", "restore", first_id, "--json"], &[]);
+    assert!(
+        restore.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&restore.stderr)
+    );
+
+    // 10. Remove bundle cleans up unpacked skill + [mcp.servers.pack-srv] + [bundles.demo-pack].
+    let rm = run(&["bundle", "remove", "demo-pack", "--json"], &[]);
+    assert!(
+        rm.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rm.stderr)
+    );
+    assert!(!home.join(".agents/skills/bundled-skill").exists());
+    let final_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(!final_cfg.contains("[bundles.demo-pack]"));
+    assert!(!final_cfg.contains("[mcp.servers.pack-srv]"));
+    assert!(final_cfg.contains("# User comment preserved across bundle updates"));
 
     let _ = std::fs::remove_dir_all(&base);
 }
