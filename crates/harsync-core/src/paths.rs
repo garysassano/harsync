@@ -225,16 +225,20 @@ pub fn canonical_or_clean(path: &Path) -> PathBuf {
 pub fn same_path(a: &Path, b: &Path) -> bool {
     let ca = canonical_or_clean(a);
     let cb = canonical_or_clean(b);
-    if paths_equal_lexical(&ca, &cb) {
-        return true;
+    paths_equal_lexical(&ca, &cb) || same_file_identity(&ca, &cb)
+}
+
+#[cfg(unix)]
+fn same_file_identity(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+        _ => false,
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(&ca), std::fs::metadata(&cb)) {
-            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
-        }
-    }
+}
+
+#[cfg(not(unix))]
+fn same_file_identity(_a: &Path, _b: &Path) -> bool {
     false
 }
 
