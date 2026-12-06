@@ -1726,7 +1726,9 @@ pass_env = ["TOKEN"]
             fs::write(&path, &rendered).expect("write schema/config.schema.json");
             return;
         }
-        let published = fs::read_to_string(&path).expect("read schema/config.schema.json");
+        let published = fs::read_to_string(&path)
+            .expect("read schema/config.schema.json")
+            .replace("\r\n", "\n");
         assert_eq!(
             published, rendered,
             "schema/config.schema.json is out of date; regenerate with HARSYNC_WRITE_SCHEMA=1 cargo test -p harsync-core --lib published_schema"
