@@ -10,7 +10,7 @@ One desired state for every AI coding harness: keep skills, global instructions,
 
 ## Quick start
 
-Write `~/.config/harsync/config.toml` (or pass `--config` / `$HARSYNC_CONFIG`). Declare each harness you use once under `[harnesses.<name>]` — built-in harnesses and extra profiles use the same table, and MCP servers default to every declared harness with MCP enabled:
+Generate a starter `~/.config/harsync/config.toml` from the harnesses already installed on your machine (`harsync init --write`), or write one directly (override with `--config` / `$HARSYNC_CONFIG`). Declare each harness you use once under `[harnesses.<name>]` — built-in harnesses and extra profiles use the same table, and MCP servers default to every declared harness with MCP enabled:
 
 ```toml
 #:schema https://raw.githubusercontent.com/garysassano/harsync/v0.1.0/schema/config.schema.json
@@ -47,10 +47,14 @@ command = "npx"
 args = ["-y", "@example/docs-mcp@1.0.0"]
 ```
 
-Validate the config offline:
+Validate, preview, and apply:
 
 ```sh
 harsync config check
+harsync sync --dry-run
+harsync sync
+harsync status
+harsync doctor
 ```
 
 ## Installation
@@ -66,6 +70,8 @@ cargo binstall harsync
 ## Documentation
 
 - [Vision](docs/vision.md): why harsync exists and how it fits beside mise and omnifob.
+- [Configuration guide](docs/guides/configuration.md): config layout, profiles, MCP env refs and bundles.
+- [Usage guide](docs/guides/usage.md): daily workflow, conflict resolution, live MCP checks and portable `mcp.json` export.
 - [Harnesses](docs/harnesses/README.md): supported harnesses, native paths, scanned directories and MCP formats.
 - [Decisions](docs/decisions.md): architectural choices and their reasons.
 - [Config schema](schema/config.schema.json): JSON Schema for editor completion and `taplo check`.

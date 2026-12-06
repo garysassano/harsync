@@ -8,6 +8,8 @@
 
 pub mod bundles;
 pub mod config;
+pub mod doctor;
+pub mod engine;
 pub mod harnesses;
 pub mod instructions;
 pub mod mcp;
