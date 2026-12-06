@@ -118,9 +118,9 @@ pub enum McpCommand {
         /// Accept changed or added tool definitions as the new pin baseline (requires --live).
         #[arg(long)]
         accept_tools: bool,
-        /// Per-server live probe timeout in seconds.
-        #[arg(long, default_value_t = 20, value_name = "SECS")]
-        timeout: u64,
+        /// Per-server live probe timeout in seconds (overrides `[settings].live_timeout_secs`, default 20).
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
         /// Limit checks to specific server names.
         names: Vec<String>,
     },
@@ -128,6 +128,11 @@ pub enum McpCommand {
     Export {
         /// Limit export to specific server names.
         names: Vec<String>,
+    },
+    /// Convert a standard mcp.json file (or `-` for stdin) into `[mcp.<name>]` TOML.
+    Import {
+        /// Path to mcp.json, or `-` to read from stdin.
+        path: PathBuf,
     },
     /// List or restore entry-level MCP backups.
     Backups {

@@ -36,6 +36,10 @@ pub struct State {
     /// Pinned MCP tool definition hashes keyed by server name -> tool name -> SHA-256.
     #[serde(default)]
     pub tool_pins: BTreeMap<String, BTreeMap<String, String>>,
+    /// Provenance of each pinned MCP server (`"user"` or `"bundle:<name>"`).
+    /// When provenance changes, existing `tool_pins` for that server are reset.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp_provenance: BTreeMap<String, String>,
     /// Unpacked Agent Plugins bundle states keyed by bundle name.
     #[serde(default)]
     pub bundles: BTreeMap<String, BundleRecord>,
@@ -49,8 +53,37 @@ impl Default for State {
             instructions: BTreeMap::new(),
             mcp: BTreeMap::new(),
             tool_pins: BTreeMap::new(),
+            mcp_provenance: BTreeMap::new(),
             bundles: BTreeMap::new(),
         }
+    }
+}
+
+impl State {
+    /// Resets `tool_pins` for any server whose provenance changed (`user` <-> `bundle:<name>`).
+    /// Returns true if any pin or provenance entry changed.
+    pub fn reconcile_mcp_provenance(
+        &mut self,
+        servers: &BTreeMap<String, crate::lockfile::EffectiveMcpServer>,
+    ) -> bool {
+        let mut changed = false;
+        for (name, eff) in servers {
+            match self.mcp_provenance.get(name) {
+                Some(prev) if prev == &eff.provenance => {}
+                Some(_) => {
+                    self.tool_pins.remove(name);
+                    self.mcp_provenance
+                        .insert(name.clone(), eff.provenance.clone());
+                    changed = true;
+                }
+                None => {
+                    self.mcp_provenance
+                        .insert(name.clone(), eff.provenance.clone());
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 }
 

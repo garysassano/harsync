@@ -492,6 +492,7 @@ pub fn plan_skills(
         .collect();
 
     let mut target_plans = Vec::new();
+    let mut scope_discoveries: BTreeMap<String, Discovery> = BTreeMap::new();
     for target in &resolved_targets {
         if !target.skills_enabled {
             target_plans.push(TargetSkillsPlan {
@@ -505,15 +506,54 @@ pub fn plan_skills(
             continue;
         }
 
+        let Some(target_skills_cfg) = config.skills_for_scope(&target.scope_id) else {
+            // Isolated scope with no [skills] declaration: never leak root skills into it.
+            target_plans.push(TargetSkillsPlan {
+                target: target.name.clone(),
+                target_dir: target.skills_dir.clone(),
+                disabled: true,
+                prune_suppressed: false,
+                will_create_dir: false,
+                entries: Vec::new(),
+            });
+            continue;
+        };
+
         let owned = state.skills.get(&target.name);
-        let plan = plan_single_target(
-            target,
-            &source_dir,
-            &skill_map,
-            owned,
-            discovery.source_incomplete,
-        )?;
-        target_plans.push(plan);
+        if target.scope_id == crate::config::ROOT_SCOPE {
+            let plan = plan_single_target(
+                target,
+                &source_dir,
+                &skill_map,
+                owned,
+                discovery.source_incomplete,
+            )?;
+            target_plans.push(plan);
+        } else {
+            let scope_source = expand_home(&target_skills_cfg.source, &env.home);
+            if !scope_discoveries.contains_key(&target.scope_id) {
+                let d = discover_skills(
+                    &scope_source,
+                    target_skills_cfg.follow_source_links,
+                    &active_dirs,
+                )?;
+                scope_discoveries.insert(target.scope_id.clone(), d);
+            }
+            let scope_disc = &scope_discoveries[&target.scope_id];
+            let scope_skill_map: BTreeMap<&str, &DiscoveredSkill> = scope_disc
+                .skills
+                .iter()
+                .map(|s| (s.name.as_str(), s))
+                .collect();
+            let plan = plan_single_target(
+                target,
+                &scope_source,
+                &scope_skill_map,
+                owned,
+                scope_disc.source_incomplete,
+            )?;
+            target_plans.push(plan);
+        }
     }
 
     let overlaps = detect_overlaps(&resolved_targets, &source_dir);

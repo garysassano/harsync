@@ -389,7 +389,7 @@ mod tests {
 [harnesses.codex]
 [harnesses.opencode]
 
-[mcp.servers.docs]
+[mcp.docs]
 transport = "stdio"
 command = "npx"
 args = ["-y", "@example/docs-mcp@1.0.0"]

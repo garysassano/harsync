@@ -2,40 +2,49 @@
 
 ## 1. Standalone Rust workspace (`harsync-core` + `harsync`)
 
-All planning, validation, rendering, format-preserving editing and state management live in `harsync-core`, which denies `clippy::print_stdout` and `clippy::print_stderr`. The `harsync` binary crate handles CLI parsing, exit codes and formatting. This matches `omnifob` and keeps the core testable and embeddable without leaking output or secrets.
+All planning, validation, rendering, format-preserving editing, lockfile resolution and state management live in `harsync-core`, which denies `clippy::print_stdout` and `clippy::print_stderr`. The `harsync` binary crate handles CLI parsing, exit codes and formatting. This matches `omnifob` and keeps the core testable and embeddable without leaking output or secrets.
 
 ## 2. Single binary name (`harsync`)
 
 Unlike `omnifob` (`fob`), which is typed on every cloud command, harness syncing runs occasionally (`harsync sync`, `harsync diff`, `harsync doctor`). A single 7-letter name avoids `PATH` collisions and keeps release archives simple.
 
-## 3. Unified harness-first TOML schema (`[harnesses.<name>]`)
+## 3. Human-owned TOML schema with one union (`[harnesses]`)
 
 `~/.config/harsync/config.toml` matches `mise` and `omnifob`, with `schema/config.schema.json` generated via `schemars` (Draft 07) and parity-tested in CI.
 
-Rather than repeating target lists across `[skills]`, `[instructions]`, every MCP server and every bundle — and treating extra profiles as a separate `[accounts.*]` concept — every harness in use is declared once under `[harnesses.<name>]`:
+- **Single union budget (`harnesses`)**: `[harnesses]` accepts `name = true`, `name = false` (equivalent to absent, needed for per-machine layer overrides), or a configuration table (`name = { ... }` / `[harnesses.<name>]`). Deserialization uses a custom Serde visitor rather than `#[serde(untagged)]` so `deny_unknown_fields` preserves exact typo diagnostics. Every other field (`[skills]`, `[instructions]`, `command` + `args`, `pass_env`, and bundle selection arrays) stays monomorphic.
+- **Flat `[mcp.<name>]` + `[settings]`**: removing the intermediate `servers` table keeps MCP declarations flat while `[settings]` holds global defaults cleanly without reserving server names.
+- **Uniform routing vocabulary**: `targets` and `exclude_targets` always name harnesses; bundle item selection uses `skills`, `exclude_skills`, `mcp` and `exclude_mcp` with `["*"]` selecting all current and future upstream items.
+- **Smart skill auto-detection**: omitting `skills` on a harness skips redundant symlinks when that harness already scans `[skills].source` natively (for example Codex, OpenCode, Pi and OMP reading `~/.agents/skills`), while still allowing explicit `skills = true` or `skills = false`.
 
-- Built-in harnesses (`[harnesses.claude]`, `[harnesses.codex]`, ...) and extra profiles (`[harnesses.claude-work]` with `agent = "claude"` and `config_dir = "~/.claude-work"`) share one uniform schema and toggle set (`skills`, `instructions`, `mcp`).
-- `skills` defaults to automatic detection: `harsync` skips creating redundant symlinks when the harness already scans `[skills].source` natively (for example Codex, OpenCode, Pi and OMP reading `~/.agents/skills`), while still allowing explicit `skills = true` or `skills = false`.
-- MCP servers and bundles default to every declared harness with `mcp = true`, with optional `targets` or `exclude_targets` overrides.
+## 4. Composable includes: `layers` vs. `scopes`
 
-Programmatic config edits use `toml_edit` and fold `$HOME` back to `~/` by default so dotfile diffs stay clean.
+`harsync` is intentionally working-directory-independent (unlike `mise`, which layers by `cwd`), so multi-machine and per-client customization uses fixed-path includes in the root config:
 
-## 4. Unified built-in harness registry
+- **`[include].layers`** (`local.toml`): per-machine optional override files that replace root entries whole at entry level (including disabling a harness with `= false`).
+- **`[include].scopes`** (`~/git-*/harsync.toml`): additive-only per-tree files (collisions fail closed naming both files, making merge order-independent).
+- **Scope isolation rule**: untargeted declarations (`[mcp.*]`, `[skills]`, `[instructions]`, `[bundles.*]`) fan out strictly within their declaring scope so client-credential MCP servers in a client tree can never accidentally leak into personal harnesses, and personal servers do not auto-attach to client profiles. Crossing scope boundaries requires explicit `targets = [...]`.
+
+## 5. Pure human-owned `config.toml` + tracked `harsync.lock`
+
+`harsync` never rewrites `config.toml` during sync or bundle updates. Each config file that declares bundles owns a sibling `harsync.lock` (`~/.config/harsync/harsync.lock` or `~/git-<client>/harsync.lock`) recording resolved Git commits, skill file digests, and full resolved bundle MCP definitions. This keeps dotfile diffs 100% human-authored while making upstream MCP command/arg changes reviewable in version control, and lets `layers` and `scopes` compose without config write-back ambiguity. User routing or secret tweaks for a bundled server live under `[bundles.<name>.overrides.<server>]`; user `[mcp.<name>]` collisions fail closed.
+
+## 6. Unified built-in harness registry
 
 Every supported harness is declared in one typed registry entry covering skills directory, scanned directories (`also_scans` + `off_when_env`), `one_skill_per_name` deduplication, global instruction path, MCP config path/format/key-path/field-mapping, default `config_dir` and environment variable override. Keeping all of these together eliminates drift between subsystems.
 
-## 5. One unified state store per scope
+## 7. One unified state store per scope
 
-All durable ownership records (skill links, instruction links, MCP entries, bundle commits/selections and MCP tool pins) live in `~/.local/state/harsync/state.json`, loaded once and saved once per run under a non-blocking `std::fs::File::try_lock()` lock with a crash-safe `pending.json` journal. No dotfiles are dropped inside harness skill directories. Disposable token-cost estimates live separately in `cache.json`, and entry-level MCP backups plus pre-attach instruction backups live under `backups/`.
+All machine-local ownership records (skill links, instruction links, MCP entries, bundle records, MCP provenance and MCP tool pins) live in `~/.local/state/harsync/state.json`, loaded once and saved once per run under a non-blocking `std::fs::File::try_lock()` lock with a crash-safe `pending.json` journal. No dotfiles are dropped inside harness skill directories. Disposable token-cost estimates live separately in `cache.json`, and entry-level MCP backups plus pre-attach instruction backups live under `backups/`.
 
-## 6. Desired-state drift and Plan → Validate → Apply
+## 8. Desired-state drift and Plan → Validate → Apply
 
 Drift is always evaluated from desired state vs. live native state first; last-written hashes exist only to tell a real hand edit apart from a clean update. Every resource is planned and validated before any write occurs, and a broken declaration fails non-zero before touching disk.
 
-## 7. OpenCode 2 native layout only
+## 9. OpenCode 2 native layout only
 
 OpenCode 2 nests MCP servers under `mcp.servers.<name>` and ignores per-server fields such as `protocol` in the deprecated top-level `mcp.<name>` layout. `harsync` writes `mcp.servers.<name>` exclusively, preserves unmanaged fields, and migrates owned legacy top-level entries cleanly on sync while leaving unmanaged top-level entries alone.
 
-## 8. Alternative MCP delivery (such as `openai/mcpfs`)
+## 10. Alternative MCP delivery (such as `openai/mcpfs`)
 
-Tools such as [openai/mcpfs](https://github.com/openai/mcpfs) project MCP servers as a read-only Linux FUSE / virtio-fs filesystem (`tools/`, `resources/`, `skills/`) so agents invoke tools through standard shell commands without loading large JSON tool schemas into every turn or depending on divergent native MCP clients. `harsync` does not embed a runtime FUSE daemon, because `mcpfs` is Linux-only and orthogonal to config syncing; however, `[mcp.servers.*]` is kept portable so a future export target (generating `mcpfs` mount commands or systemd units from the same declarations) can be added cleanly without changing the core schema.
+Tools such as [openai/mcpfs](https://github.com/openai/mcpfs) project MCP servers as a read-only Linux FUSE / virtio-fs filesystem (`tools/`, `resources/`, `skills/`) so agents invoke tools through standard shell commands without loading large JSON tool schemas into every turn or depending on divergent native MCP clients. `harsync` does not embed a runtime FUSE daemon, because `mcpfs` is Linux-only and orthogonal to config syncing; instead `harsync mcp export` projects effective MCP declarations to standard portable `mcp.json`, and `harsync mcp import` converts any `mcp.json` into `[mcp.<name>]` TOML.

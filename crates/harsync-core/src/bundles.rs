@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::{BundleConfig, Config, EnvValue, McpServerConfig, McpTransport};
+use crate::lockfile::{LockedBundle, LockfileSet};
 use crate::mcp::render::canonical_value_hash;
 use crate::paths::{Env, canonical_or_clean, expand_home, lexical_clean, sha256_hex};
 use crate::state::{BundleRecord, State};
@@ -171,23 +172,21 @@ pub fn discover_source(
 }
 
 /// Computes the deterministic SHA-256 fingerprint of every selection input on
-/// `bundle` (`source`, `plugin`, `into`, `skills`, `mcp`), preserving the
-/// distinction between `None` and `Some([])`.
+/// `bundle` (`source`, `plugin`, `rev`, `into`, `skills`, `exclude_skills`,
+/// `mcp`, `exclude_mcp`, `targets`, `exclude_targets`, `overrides`).
 pub fn selection_fingerprint(bundle: &BundleConfig) -> String {
     let payload = json!({
         "source": bundle.source,
         "plugin": bundle.plugin,
+        "rev": bundle.rev,
         "into": bundle.into,
-        "skills": bundle.skills.as_ref().map(|s| json!({
-            "include": s.include,
-            "exclude": s.exclude,
-        })),
-        "mcp": bundle.mcp.as_ref().map(|m| json!({
-            "include": m.include,
-            "exclude": m.exclude,
-            "targets": m.targets,
-            "exclude_targets": m.exclude_targets,
-        })),
+        "skills": bundle.skills,
+        "exclude_skills": bundle.exclude_skills,
+        "mcp": bundle.mcp,
+        "exclude_mcp": bundle.exclude_mcp,
+        "targets": bundle.targets,
+        "exclude_targets": bundle.exclude_targets,
+        "overrides": bundle.overrides,
     });
     canonical_value_hash(&payload)
 }
@@ -258,31 +257,35 @@ pub fn can_skip_fetch(
 }
 
 /// Plans (and optionally applies when `!dry_run`) updates for a single declared
-/// bundle against `config` and `state`.
+/// bundle against `config`, `locks`, and `state`.
 ///
-/// Compares existing MCP entries against the **desired** `McpServerConfig`
-/// before treating a difference from `prev.mcps` as a local hand edit.
+/// `config` is never mutated: unpacked skills are written under `[skills].source`
+/// and resolved MCP definitions + skill digests are written to the bundle's
+/// sibling `harsync.lock`.
+#[allow(clippy::too_many_arguments)]
 pub fn sync_bundle(
     name: &str,
     bundle: &BundleConfig,
-    config: &mut Config,
+    config: &Config,
+    locks: &mut LockfileSet,
     state: &mut State,
     env: &Env,
     dry_run: bool,
     force: bool,
 ) -> anyhow::Result<BundleCheckReport> {
+    let scope_id = config.bundle_scope(name);
     let skills_root = config
-        .skills
-        .as_ref()
+        .skills_for_scope(scope_id)
         .map(|s| expand_home(&s.source, &env.home));
 
     let prev = state.bundles.get(name).cloned();
+    let prev_lock = locks.get_bundle(config, name).cloned();
     let is_local = is_local_directory_source(&bundle.source, env);
 
-    // Check fast path when we already have state and a remote repo.
-    if let Some(prev_rec) = &prev {
+    // Check fast path when we already have state, lockfile, and a remote repo.
+    if let (Some(prev_rec), Some(prev_locked)) = (&prev, &prev_lock) {
         let (has_missing, has_drift) =
-            detect_local_bundle_drift(prev_rec, skills_root.as_deref(), config);
+            detect_local_bundle_drift(prev_rec, prev_locked, skills_root.as_deref());
         let remote_head = if !is_local && !is_github_tree_url(&bundle.source) {
             git_ls_remote_head(&remote_git_url(&bundle.source))
                 .ok()
@@ -296,7 +299,7 @@ pub fn sync_bundle(
             remote_head.as_deref(),
             has_missing,
             has_drift,
-            None,
+            bundle.rev.as_deref(),
             is_local,
         ) {
             return Ok(BundleCheckReport {
@@ -311,7 +314,7 @@ pub fn sync_bundle(
         }
     }
 
-    let acquired = acquire_source(&bundle.source, None, env)?;
+    let acquired = acquire_source(&bundle.source, bundle.rev.as_deref(), env)?;
     let (plugins, _) = discover_plugins(&acquired.scan_root)?;
 
     let plugin_name = bundle.plugin.as_deref().unwrap_or(name);
@@ -334,7 +337,7 @@ pub fn sync_bundle(
         )));
     }
 
-    // Validate explicit include lists against plugin items and skipped items.
+    // Validate explicit selection lists against plugin items and skipped items.
     let selected_skills = select_bundle_skills(name, bundle, plugin)?;
     let selected_mcps = select_bundle_mcps(name, bundle, plugin)?;
 
@@ -346,12 +349,12 @@ pub fn sync_bundle(
             find_new_items(
                 &known_skills,
                 &prev_rec.known_skills,
-                bundle.skills.as_ref().and_then(|s| s.include.as_deref()),
+                !bundle.skills.is_empty() && !bundle.selects_all_skills(),
             ),
             find_new_items(
                 &known_mcps,
                 &prev_rec.known_mcps,
-                bundle.mcp.as_ref().and_then(|m| m.include.as_deref()),
+                !bundle.mcp.is_empty() && !bundle.selects_all_mcp(),
             ),
         ),
         None => (Vec::new(), Vec::new()),
@@ -360,6 +363,7 @@ pub fn sync_bundle(
     let mut report_items = Vec::new();
     let mut next_skills_state: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut next_mcps_state: BTreeMap<String, String> = BTreeMap::new();
+    let mut next_locked_mcps: BTreeMap<String, McpServerConfig> = BTreeMap::new();
 
     // --- Plan & apply skills ---
     let mut selected_skill_rel_paths = BTreeSet::new();
@@ -368,7 +372,7 @@ pub fn sync_bundle(
             Coded::new(
                 Code::ConfigInvalid,
                 format!(
-                    "bundles.{name}: bundle selects skills, but [skills].source is not configured"
+                    "bundles.{name}: bundle selects skills, but [skills].source is not configured for this scope"
                 ),
             )
         })?;
@@ -467,30 +471,29 @@ pub fn sync_bundle(
         }
     }
 
-    // --- Plan & apply MCP servers (desired-state comparison FIRST) ---
+    // --- Plan & lock MCP servers (stored in sibling harsync.lock, never rewriting config.toml) ---
     let mut selected_mcp_names = BTreeSet::new();
-    let bundle_targets = bundle.mcp.as_ref().and_then(|m| m.targets.clone());
-    let bundle_exclude_targets = bundle
-        .mcp
-        .as_ref()
-        .map(|m| m.exclude_targets.clone())
-        .unwrap_or_default();
-
     for mcp_item in &selected_mcps {
+        if config.mcp.contains_key(&mcp_item.name) {
+            return Err(anyhow::Error::new(
+                Coded::new(
+                    Code::ConfigInvalid,
+                    format!(
+                        "bundles.{name}: MCP server '{}' collides with user [mcp.{}]; remove one or exclude it from bundles.{name}",
+                        mcp_item.name, mcp_item.name
+                    ),
+                )
+                .with("bundle", name)
+                .with("server", mcp_item.name.as_str()),
+            ));
+        }
+
         selected_mcp_names.insert(mcp_item.name.clone());
-        let mut desired = mcp_item.server.clone();
-        desired.targets = bundle_targets.clone();
-        desired.exclude_targets = bundle_exclude_targets.clone();
+        let desired = mcp_item.server.clone();
         let want_hash = hash_mcp_server(&desired);
+        let prev_locked_srv = prev_lock.as_ref().and_then(|l| l.mcp.get(&mcp_item.name));
 
-        let existing = config
-            .mcp
-            .as_ref()
-            .and_then(|m| m.servers.get(&mcp_item.name))
-            .cloned();
-        let prev_hash = prev.as_ref().and_then(|p| p.mcps.get(&mcp_item.name));
-
-        match existing {
+        match prev_locked_srv {
             None => {
                 report_items.push(BundleItemReport {
                     kind: "mcp",
@@ -498,107 +501,60 @@ pub fn sync_bundle(
                     action: BundleItemAction::Install,
                     detail: None,
                 });
-                if !dry_run {
-                    config
-                        .mcp
-                        .get_or_insert_with(Default::default)
-                        .servers
-                        .insert(mcp_item.name.clone(), desired);
-                }
-                next_mcps_state.insert(mcp_item.name.clone(), want_hash);
             }
-            Some(cur) => {
-                let cur_hash = hash_mcp_server(&cur);
-                // Compare against desired state FIRST (lesson 59c21e6)!
-                if cur_hash == want_hash {
+            Some(old_srv) => {
+                if hash_mcp_server(old_srv) == want_hash {
                     report_items.push(BundleItemReport {
                         kind: "mcp",
                         name: mcp_item.name.clone(),
                         action: BundleItemAction::UpToDate,
                         detail: None,
                     });
-                    next_mcps_state.insert(mcp_item.name.clone(), want_hash);
-                } else if let Some(prev_h) = prev_hash
-                    && &cur_hash != prev_h
-                    && !force
-                {
-                    report_items.push(BundleItemReport {
-                        kind: "mcp",
-                        name: mcp_item.name.clone(),
-                        action: BundleItemAction::Modified,
-                        detail: Some(
-                            "locally modified in config; pass --force to overwrite".into(),
-                        ),
-                    });
-                    next_mcps_state.insert(mcp_item.name.clone(), prev_h.clone());
-                } else if prev_hash.is_none() && !force {
-                    report_items.push(BundleItemReport {
-                        kind: "mcp",
-                        name: mcp_item.name.clone(),
-                        action: BundleItemAction::Modified,
-                        detail: Some(
-                            "existing non-bundle server collides; pass --force to replace".into(),
-                        ),
-                    });
                 } else {
-                    let detail = describe_mcp_config_diff(&cur, &desired);
+                    let detail = describe_mcp_config_diff(old_srv, &desired);
                     report_items.push(BundleItemReport {
                         kind: "mcp",
                         name: mcp_item.name.clone(),
                         action: BundleItemAction::Update,
                         detail: Some(detail),
                     });
-                    if !dry_run {
-                        config
-                            .mcp
-                            .get_or_insert_with(Default::default)
-                            .servers
-                            .insert(mcp_item.name.clone(), desired);
-                    }
-                    next_mcps_state.insert(mcp_item.name.clone(), want_hash);
                 }
             }
         }
+        next_mcps_state.insert(mcp_item.name.clone(), want_hash);
+        next_locked_mcps.insert(mcp_item.name.clone(), desired);
     }
 
-    // Prune deselected MCP servers unless locally hand-edited.
-    if let Some(prev_rec) = &prev {
-        for (old_name, prev_h) in &prev_rec.mcps {
-            if selected_mcp_names.contains(old_name) {
-                continue;
-            }
-            let Some(cur) = config
-                .mcp
-                .as_ref()
-                .and_then(|m| m.servers.get(old_name))
-                .cloned()
-            else {
-                continue;
-            };
-            let cur_hash = hash_mcp_server(&cur);
-            if &cur_hash != prev_h && !force {
-                report_items.push(BundleItemReport {
-                    kind: "mcp",
-                    name: old_name.clone(),
-                    action: BundleItemAction::Modified,
-                    detail: Some("deselected but locally modified; kept in config".into()),
-                });
-                next_mcps_state.insert(old_name.clone(), prev_h.clone());
-            } else {
+    // Report deselected or upstream-removed MCP servers from the previous lock.
+    if let Some(prev_locked) = &prev_lock {
+        for old_name in prev_locked.mcp.keys() {
+            if !selected_mcp_names.contains(old_name) {
                 report_items.push(BundleItemReport {
                     kind: "mcp",
                     name: old_name.clone(),
                     action: BundleItemAction::Remove,
                     detail: None,
                 });
-                if !dry_run && let Some(mcp) = config.mcp.as_mut() {
-                    mcp.servers.remove(old_name);
-                }
             }
         }
     }
 
     if !dry_run {
+        let fp = selection_fingerprint(bundle);
+        locks.set_bundle(
+            config,
+            name,
+            LockedBundle {
+                source: bundle.source.clone(),
+                plugin: plugin_name.to_string(),
+                rev: bundle.rev.clone(),
+                commit: acquired.commit.clone(),
+                version: plugin.version.clone(),
+                selection: fp.clone(),
+                skills: next_skills_state.clone(),
+                mcp: next_locked_mcps,
+            },
+        );
         state.bundles.insert(
             name.to_string(),
             BundleRecord {
@@ -609,7 +565,7 @@ pub fn sync_bundle(
                 known_mcps,
                 skills: next_skills_state,
                 mcps: next_mcps_state,
-                selection: selection_fingerprint(bundle),
+                selection: fp,
             },
         );
     }
@@ -625,71 +581,44 @@ pub fn sync_bundle(
     })
 }
 
-/// Removes a bundle's unmodified unpacked skills and MCP servers and clears its state.
+/// Removes a bundle's unmodified unpacked skills and clears its lockfile and
+/// state records without mutating `config.toml`.
 pub fn remove_bundle(
     name: &str,
-    config: &mut Config,
+    config: &Config,
+    locks: &mut LockfileSet,
     state: &mut State,
     env: &Env,
     force: bool,
 ) -> anyhow::Result<Vec<BundleItemReport>> {
     let mut items = Vec::new();
+    let scope_id = config.bundle_scope(name);
     let skills_root = config
-        .skills
-        .as_ref()
+        .skills_for_scope(scope_id)
         .map(|s| expand_home(&s.source, &env.home));
 
-    if let Some(prev) = state.bundles.get(name).cloned() {
-        if let Some(root) = &skills_root {
-            for (rel_path, prev_h) in &prev.skills {
-                let dest = root.join(rel_path);
-                if !dest.exists() {
-                    continue;
-                }
-                let cur_h = compute_dir_file_hashes(&dest)?;
-                if &cur_h != prev_h && !force {
-                    items.push(BundleItemReport {
-                        kind: "skill",
-                        name: rel_path.clone(),
-                        action: BundleItemAction::Modified,
-                        detail: Some("locally modified; detached and kept on disk".into()),
-                    });
-                } else {
-                    fs::remove_dir_all(&dest)?;
-                    prune_empty_parents(dest.parent(), root);
-                    items.push(BundleItemReport {
-                        kind: "skill",
-                        name: rel_path.clone(),
-                        action: BundleItemAction::Remove,
-                        detail: None,
-                    });
-                }
-            }
-        }
-
-        for (mcp_name, prev_h) in &prev.mcps {
-            let Some(cur) = config
-                .mcp
-                .as_ref()
-                .and_then(|m| m.servers.get(mcp_name))
-                .cloned()
-            else {
+    if let Some(prev) = state.bundles.get(name).cloned()
+        && let Some(root) = &skills_root
+    {
+        for (rel_path, prev_h) in &prev.skills {
+            let dest = root.join(rel_path);
+            if !dest.exists() {
                 continue;
-            };
-            if &hash_mcp_server(&cur) != prev_h && !force {
+            }
+            let cur_h = compute_dir_file_hashes(&dest)?;
+            if &cur_h != prev_h && !force {
                 items.push(BundleItemReport {
-                    kind: "mcp",
-                    name: mcp_name.clone(),
+                    kind: "skill",
+                    name: rel_path.clone(),
                     action: BundleItemAction::Modified,
-                    detail: Some("locally modified; kept in config".into()),
+                    detail: Some("locally modified; detached and kept on disk".into()),
                 });
             } else {
-                if let Some(mcp) = config.mcp.as_mut() {
-                    mcp.servers.remove(mcp_name);
-                }
+                fs::remove_dir_all(&dest)?;
+                prune_empty_parents(dest.parent(), root);
                 items.push(BundleItemReport {
-                    kind: "mcp",
-                    name: mcp_name.clone(),
+                    kind: "skill",
+                    name: rel_path.clone(),
                     action: BundleItemAction::Remove,
                     detail: None,
                 });
@@ -697,15 +626,26 @@ pub fn remove_bundle(
         }
     }
 
-    config.bundles.remove(name);
+    if let Some(locked) = locks.get_bundle(config, name).cloned() {
+        for mcp_name in locked.mcp.keys() {
+            items.push(BundleItemReport {
+                kind: "mcp",
+                name: mcp_name.clone(),
+                action: BundleItemAction::Remove,
+                detail: None,
+            });
+        }
+    }
+
+    locks.remove_bundle(config, name);
     state.bundles.remove(name);
     Ok(items)
 }
 
 fn detect_local_bundle_drift(
     prev: &BundleRecord,
+    prev_lock: &LockedBundle,
     skills_root: Option<&Path>,
-    config: &Config,
 ) -> (bool, bool) {
     let mut missing = false;
     let mut drift = false;
@@ -722,7 +662,7 @@ fn detect_local_bundle_drift(
     }
 
     for (mcp_name, expected_hash) in &prev.mcps {
-        match config.mcp.as_ref().and_then(|m| m.servers.get(mcp_name)) {
+        match prev_lock.mcp.get(mcp_name) {
             None => missing = true,
             Some(srv) => {
                 if &hash_mcp_server(srv) != expected_hash {
@@ -735,8 +675,8 @@ fn detect_local_bundle_drift(
     (missing, drift)
 }
 
-fn find_new_items(current: &[String], known: &[String], include: Option<&[String]>) -> Vec<String> {
-    if include.is_none() {
+fn find_new_items(current: &[String], known: &[String], explicit_list: bool) -> Vec<String> {
+    if !explicit_list {
         return Vec::new();
     }
     let known_set: BTreeSet<&str> = known.iter().map(String::as_str).collect();
@@ -752,40 +692,11 @@ fn select_bundle_skills(
     bundle: &BundleConfig,
     plugin: &PluginInfo,
 ) -> anyhow::Result<Vec<BundleSkillItem>> {
-    let Some(sel) = &bundle.skills else {
+    if bundle.skills.is_empty() {
         return Ok(Vec::new());
-    };
-    if let Some(include) = &sel.include {
-        let mut out = Vec::new();
-        for name in include {
-            if let Some(item) = plugin.skills.iter().find(|s| &s.name == name) {
-                out.push(item.clone());
-            } else if let Some(skipped) = plugin
-                .skipped
-                .iter()
-                .find(|s| s.kind == "skill" && &s.name == name)
-            {
-                return Err(anyhow::Error::new(Coded::new(
-                    Code::ConfigInvalid,
-                    format!(
-                        "bundles.{bundle_name}.skills.include: skill '{name}' is not portable: {}",
-                        skipped.reason
-                    ),
-                )));
-            } else {
-                return Err(anyhow::Error::new(Coded::new(
-                    Code::ConfigInvalid,
-                    format!(
-                        "bundles.{bundle_name}.skills.include: skill '{name}' not found in plugin '{}'",
-                        plugin.name
-                    ),
-                )));
-            }
-        }
-        return Ok(out);
     }
-    if let Some(exclude) = &sel.exclude {
-        let ex: BTreeSet<&str> = exclude.iter().map(String::as_str).collect();
+    if bundle.selects_all_skills() {
+        let ex: BTreeSet<&str> = bundle.exclude_skills.iter().map(String::as_str).collect();
         return Ok(plugin
             .skills
             .iter()
@@ -793,7 +704,33 @@ fn select_bundle_skills(
             .cloned()
             .collect());
     }
-    Ok(Vec::new())
+    let mut out = Vec::new();
+    for name in &bundle.skills {
+        if let Some(item) = plugin.skills.iter().find(|s| &s.name == name) {
+            out.push(item.clone());
+        } else if let Some(skipped) = plugin
+            .skipped
+            .iter()
+            .find(|s| s.kind == "skill" && &s.name == name)
+        {
+            return Err(anyhow::Error::new(Coded::new(
+                Code::ConfigInvalid,
+                format!(
+                    "bundles.{bundle_name}.skills: skill '{name}' is not portable: {}",
+                    skipped.reason
+                ),
+            )));
+        } else {
+            return Err(anyhow::Error::new(Coded::new(
+                Code::ConfigInvalid,
+                format!(
+                    "bundles.{bundle_name}.skills: skill '{name}' not found in plugin '{}'",
+                    plugin.name
+                ),
+            )));
+        }
+    }
+    Ok(out)
 }
 
 fn select_bundle_mcps(
@@ -801,40 +738,11 @@ fn select_bundle_mcps(
     bundle: &BundleConfig,
     plugin: &PluginInfo,
 ) -> anyhow::Result<Vec<BundleMcpItem>> {
-    let Some(sel) = &bundle.mcp else {
+    if bundle.mcp.is_empty() {
         return Ok(Vec::new());
-    };
-    if let Some(include) = &sel.include {
-        let mut out = Vec::new();
-        for name in include {
-            if let Some(item) = plugin.mcps.iter().find(|m| &m.name == name) {
-                out.push(item.clone());
-            } else if let Some(skipped) = plugin
-                .skipped
-                .iter()
-                .find(|s| s.kind == "mcp" && &s.name == name)
-            {
-                return Err(anyhow::Error::new(Coded::new(
-                    Code::ConfigInvalid,
-                    format!(
-                        "bundles.{bundle_name}.mcp.include: MCP server '{name}' is not portable: {}",
-                        skipped.reason
-                    ),
-                )));
-            } else {
-                return Err(anyhow::Error::new(Coded::new(
-                    Code::ConfigInvalid,
-                    format!(
-                        "bundles.{bundle_name}.mcp.include: MCP server '{name}' not found in plugin '{}'",
-                        plugin.name
-                    ),
-                )));
-            }
-        }
-        return Ok(out);
     }
-    if let Some(exclude) = &sel.exclude {
-        let ex: BTreeSet<&str> = exclude.iter().map(String::as_str).collect();
+    if bundle.selects_all_mcp() {
+        let ex: BTreeSet<&str> = bundle.exclude_mcp.iter().map(String::as_str).collect();
         return Ok(plugin
             .mcps
             .iter()
@@ -842,7 +750,33 @@ fn select_bundle_mcps(
             .cloned()
             .collect());
     }
-    Ok(Vec::new())
+    let mut out = Vec::new();
+    for name in &bundle.mcp {
+        if let Some(item) = plugin.mcps.iter().find(|m| &m.name == name) {
+            out.push(item.clone());
+        } else if let Some(skipped) = plugin
+            .skipped
+            .iter()
+            .find(|s| s.kind == "mcp" && &s.name == name)
+        {
+            return Err(anyhow::Error::new(Coded::new(
+                Code::ConfigInvalid,
+                format!(
+                    "bundles.{bundle_name}.mcp: MCP server '{name}' is not portable: {}",
+                    skipped.reason
+                ),
+            )));
+        } else {
+            return Err(anyhow::Error::new(Coded::new(
+                Code::ConfigInvalid,
+                format!(
+                    "bundles.{bundle_name}.mcp: MCP server '{name}' not found in plugin '{}'",
+                    plugin.name
+                ),
+            )));
+        }
+    }
+    Ok(out)
 }
 
 // --- Source acquisition ---
@@ -1484,6 +1418,7 @@ fn parse_plugin_mcp_json(
                 transport: Some(transport),
                 command,
                 args,
+                pass_env: Vec::new(),
                 env,
                 url,
                 headers,
@@ -1771,8 +1706,7 @@ mod tests {
 [bundles.starter]
 source = "https://github.com/example/agent-plugins.git"
 plugin = "starter"
-[bundles.starter.skills]
-include = ["code-review"]
+skills = ["code-review"]
 "#,
         )
         .unwrap();
@@ -1798,10 +1732,9 @@ include = ["code-review"]
             false
         ));
 
-        // Adding a skill to include invalidates the fast path.
+        // Adding a skill to skills invalidates the fast path.
         let mut edited = bundle.clone();
-        edited.skills.as_mut().unwrap().include =
-            Some(vec!["code-review".into(), "release-notes".into()]);
+        edited.skills = vec!["code-review".into(), "release-notes".into()];
         assert!(!can_skip_fetch(
             &edited,
             &prev,
@@ -1812,7 +1745,7 @@ include = ["code-review"]
             false
         ));
 
-        // Legacy empty selection fingerprint also forces a full check.
+        // Empty selection fingerprint also forces a full check.
         let mut legacy = prev.clone();
         legacy.selection.clear();
         assert!(!can_skip_fetch(
@@ -1827,7 +1760,7 @@ include = ["code-review"]
     }
 
     #[test]
-    fn update_mcp_entry_matching_desired_config_is_not_local_edit() {
+    fn bundle_locks_mcp_definitions_without_mutating_config_and_rejects_user_collision() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         let home = tmp.path().join("home");
@@ -1835,86 +1768,77 @@ include = ["code-review"]
         make_plugin_repo(&repo);
 
         let repo_str = repo.to_string_lossy().replace('\\', "/");
-        let mut cfg = Config::parse(&format!(
+        let cfg = Config::parse(&format!(
             r#"
 [skills]
 source = "~/.agents/skills"
 
-[harnesses.claude]
-[harnesses.pi]
+[harnesses]
+claude = true
+pi = true
 
 [bundles.starter]
 source = "{repo_str}"
 plugin = "starter"
-[bundles.starter.skills]
-include = ["code-review"]
-[bundles.starter.mcp]
-include = ["docs"]
+skills = ["code-review"]
+mcp = ["docs"]
 targets = ["claude"]
 "#
         ))
         .unwrap();
         let env = Env::isolated(&home);
+        let mut locks = LockfileSet::default();
         let mut state = State::default();
 
-        // First unpack installs code-review and docs.
+        // First unpack installs code-review and locks docs into LockfileSet (never touching cfg.mcp).
         let bundle = cfg.bundles["starter"].clone();
-        let r1 = sync_bundle("starter", &bundle, &mut cfg, &mut state, &env, false, false).unwrap();
+        let r1 = sync_bundle(
+            "starter", &bundle, &cfg, &mut locks, &mut state, &env, false, false,
+        )
+        .unwrap();
         assert!(
             r1.items
                 .iter()
                 .all(|i| i.action == BundleItemAction::Install)
         );
+        assert!(cfg.mcp.is_empty());
+        assert!(
+            locks
+                .get_bundle(&cfg, "starter")
+                .unwrap()
+                .mcp
+                .contains_key("docs")
+        );
 
-        // User adds `pi` to BOTH bundle.mcp.targets AND mcp.servers.docs.targets.
-        cfg.bundles
-            .get_mut("starter")
-            .unwrap()
-            .mcp
-            .as_mut()
-            .unwrap()
-            .targets = Some(vec!["claude".into(), "pi".into()]);
-        cfg.mcp
-            .as_mut()
-            .unwrap()
-            .servers
-            .get_mut("docs")
-            .unwrap()
-            .targets = Some(vec!["claude".into(), "pi".into()]);
-
-        let bundle2 = cfg.bundles["starter"].clone();
+        // Second run sees both items UpToDate.
         let r2 = sync_bundle(
-            "starter", &bundle2, &mut cfg, &mut state, &env, false, false,
+            "starter", &bundle, &cfg, &mut locks, &mut state, &env, false, false,
         )
         .unwrap();
-        let mcp_item = r2.items.iter().find(|i| i.kind == "mcp").unwrap();
-        assert_eq!(mcp_item.action, BundleItemAction::UpToDate);
+        assert!(
+            r2.items
+                .iter()
+                .all(|i| i.action == BundleItemAction::UpToDate)
+        );
 
-        // Real hand edit IS detected as Modified and protected!
-        cfg.mcp
-            .as_mut()
-            .unwrap()
-            .servers
-            .get_mut("docs")
-            .unwrap()
-            .args
-            .push("--token=sk-user-secret".into());
-        let r3 = sync_bundle(
-            "starter", &bundle2, &mut cfg, &mut state, &env, false, false,
+        // User declaring [mcp.docs] collides cleanly with bundle MCP.
+        let mut colliding = cfg.clone();
+        colliding.mcp.insert(
+            "docs".into(),
+            McpServerConfig {
+                command: Some("npx".into()),
+                ..Default::default()
+            },
+        );
+        let err = sync_bundle(
+            "starter", &bundle, &colliding, &mut locks, &mut state, &env, true, false,
         )
-        .unwrap();
-        let mcp_mod = r3.items.iter().find(|i| i.kind == "mcp").unwrap();
-        assert_eq!(mcp_mod.action, BundleItemAction::Modified);
-
-        // Force replace in dry-run must NOT echo sk-user-secret!
-        let r4 = sync_bundle("starter", &bundle2, &mut cfg, &mut state, &env, true, true).unwrap();
-        let json_out = serde_json::to_string(&r4).unwrap();
-        assert!(!json_out.contains("sk-user-secret"));
-        assert!(json_out.contains("changed: args"));
+        .unwrap_err();
+        assert_eq!(crate::classify(&err).0, Code::ConfigInvalid);
     }
 
     #[test]
-    fn exclude_empty_auto_installs_new_upstream_skills_and_rejects_unportable_mcp() {
+    fn wildcard_skills_auto_installs_new_upstream_skills_and_rejects_unportable_mcp() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         let home = tmp.path().join("home");
@@ -1922,52 +1846,56 @@ targets = ["claude"]
         make_plugin_repo(&repo);
 
         let repo_str = repo.to_string_lossy().replace('\\', "/");
-        let mut cfg = Config::parse(&format!(
+        let cfg = Config::parse(&format!(
             r#"
 [skills]
 source = "~/.agents/skills"
 
-[harnesses.claude]
+[harnesses]
+claude = true
 
 [bundles.starter]
 source = "{repo_str}"
 plugin = "starter"
-[bundles.starter.skills]
-exclude = []
+skills = ["*"]
 "#
         ))
         .unwrap();
         let env = Env::isolated(&home);
+        let mut locks = LockfileSet::default();
         let mut state = State::default();
 
         let b = cfg.bundles["starter"].clone();
-        sync_bundle("starter", &b, &mut cfg, &mut state, &env, false, false).unwrap();
+        sync_bundle(
+            "starter", &b, &cfg, &mut locks, &mut state, &env, false, false,
+        )
+        .unwrap();
         assert!(home.join(".agents/skills/code-review/SKILL.md").is_file());
         assert!(home.join(".agents/skills/release-notes/SKILL.md").is_file());
 
-        // Upstream adds a 3rd skill -> exclude = [] auto-installs it!
+        // Upstream adds a 3rd skill -> skills = ["*"] auto-installs it!
         fs::create_dir_all(repo.join("plugins/starter/skills/changelog")).unwrap();
         fs::write(
             repo.join("plugins/starter/skills/changelog/SKILL.md"),
             "---\nname: changelog\n---\n",
         )
         .unwrap();
-        sync_bundle("starter", &b, &mut cfg, &mut state, &env, false, false).unwrap();
+        sync_bundle(
+            "starter", &b, &cfg, &mut locks, &mut state, &env, false, false,
+        )
+        .unwrap();
         assert!(home.join(".agents/skills/changelog/SKILL.md").is_file());
 
         // Explicitly including unportable `${PLUGIN_ROOT}` MCP server fails cleanly.
         let mut bad_bundle = b;
-        bad_bundle.mcp = Some(crate::config::BundleMcpSelectionConfig {
-            include: Some(vec!["unportable".into()]),
-            exclude: None,
-            targets: Some(vec!["claude".into()]),
-            exclude_targets: Vec::new(),
-        });
+        bad_bundle.mcp = vec!["unportable".into()];
+        bad_bundle.targets = Some(vec!["claude".into()]);
         assert!(
             sync_bundle(
                 "starter",
                 &bad_bundle,
-                &mut cfg,
+                &cfg,
+                &mut locks,
                 &mut state,
                 &env,
                 true,

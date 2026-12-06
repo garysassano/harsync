@@ -295,43 +295,35 @@ fn end_to_end_sync_diff_status_doctor_export_backups_and_bundles() {
     .unwrap();
 
     let cfg_path = base.join("config.toml");
-    std::fs::write(
-        &cfg_path,
-        format!(
-            r#"#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.1.0/schema/config.schema.json
+    let raw_config = format!(
+        r#"#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.1.0/schema/config.schema.json
 
-# User comment preserved across bundle updates
+# User comment stays 100% human-owned across bundle updates
 [skills]
 source = "~/.agents/skills"
 
 [instructions]
 source = "~/.agents/AGENTS.md"
 
-[harnesses.claude]
-[harnesses.codex]
-[harnesses.opencode]
-[harnesses.claude-work]
-agent = "claude"
-config_dir = "~/.claude-work"
+[harnesses]
+claude = true
+codex = true
+opencode = true
+claude-work = {{ agent = "claude", config_dir = "~/.claude-work" }}
 
-[mcp.servers.docs]
+[mcp.docs]
 command = "/bin/sh"
 args = ["-c", "true"]
-env = {{ DOCS_API_KEY = {{ from_env = "DOCS_API_KEY" }} }}
+pass_env = ["DOCS_API_KEY"]
 
 [bundles.demo-pack]
 source = {:?}
-
-[bundles.demo-pack.skills]
-exclude = []
-
-[bundles.demo-pack.mcp]
-exclude = []
+skills = ["*"]
+mcp = ["*"]
 "#,
-            bundle_dir.display().to_string()
-        ),
-    )
-    .unwrap();
+        bundle_dir.display().to_string()
+    );
+    std::fs::write(&cfg_path, &raw_config).unwrap();
 
     let run = |args: &[&str], extra_env: &[(&str, &str)]| {
         let mut cmd = harsync_cmd();
@@ -361,7 +353,7 @@ exclude = []
     let disc_json: serde_json::Value = serde_json::from_slice(&disc.stdout).unwrap();
     assert_eq!(disc_json["plugins"][0]["name"], "demo-pack");
 
-    // 2. Update bundle (unpacks skill + inserts [mcp.servers.pack-srv] preserving comment).
+    // 2. Update bundle (unpacks skill + writes sibling harsync.lock; config.toml is untouched!).
     let b_up = run(&["bundle", "update", "--json"], &[]);
     assert!(
         b_up.status.success(),
@@ -369,9 +361,10 @@ exclude = []
         String::from_utf8_lossy(&b_up.stderr)
     );
     assert!(home.join(".agents/skills/bundled-skill/SKILL.md").is_file());
-    let updated_cfg = std::fs::read_to_string(&cfg_path).unwrap();
-    assert!(updated_cfg.contains("# User comment preserved across bundle updates"));
-    assert!(updated_cfg.contains("[mcp.servers.pack-srv]"));
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), raw_config);
+    let lock_path = base.join("harsync.lock");
+    let lock_text = std::fs::read_to_string(&lock_path).expect("harsync.lock created");
+    assert!(lock_text.contains("[bundles.demo-pack.mcp.pack-srv]"));
 
     // 3. Dry-run sync leaves native targets untouched.
     let dry = run(&["sync", "--dry-run", "--json"], &[]);
@@ -429,7 +422,7 @@ exclude = []
     assert_eq!(doc_json["ok"], true);
     assert_eq!(doc_json["errors"], 0);
 
-    // 8. MCP export outputs standard portable mcp.json with ${VAR} refs.
+    // 8. MCP export outputs standard portable mcp.json with ${VAR} refs, and mcp import round-trips it!
     let export = run(&["mcp", "export", "docs"], &[]);
     assert!(export.status.success());
     let exp_json: serde_json::Value = serde_json::from_slice(&export.stdout).unwrap();
@@ -437,6 +430,17 @@ exclude = []
         exp_json["mcpServers"]["docs"]["env"]["DOCS_API_KEY"],
         "${DOCS_API_KEY}"
     );
+    let mcp_json_path = base.join("exported.mcp.json");
+    std::fs::write(&mcp_json_path, &export.stdout).unwrap();
+    let import = run(&["mcp", "import", mcp_json_path.to_str().unwrap()], &[]);
+    assert!(
+        import.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&import.stderr)
+    );
+    let imported_toml = String::from_utf8_lossy(&import.stdout);
+    assert!(imported_toml.contains("[mcp.docs]"));
+    assert!(imported_toml.contains("pass_env = [\"DOCS_API_KEY\"]"));
 
     // 9. MCP backups list & restore works.
     let backups = run(&["mcp", "backups", "list", "--json"], &[]);
@@ -450,7 +454,7 @@ exclude = []
         String::from_utf8_lossy(&restore.stderr)
     );
 
-    // 10. Remove bundle cleans up unpacked skill + [mcp.servers.pack-srv] + [bundles.demo-pack].
+    // 10. Remove bundle cleans up unpacked skill + harsync.lock while leaving config.toml untouched.
     let rm = run(&["bundle", "remove", "demo-pack", "--json"], &[]);
     assert!(
         rm.status.success(),
@@ -458,10 +462,136 @@ exclude = []
         String::from_utf8_lossy(&rm.stderr)
     );
     assert!(!home.join(".agents/skills/bundled-skill").exists());
-    let final_cfg = std::fs::read_to_string(&cfg_path).unwrap();
-    assert!(!final_cfg.contains("[bundles.demo-pack]"));
-    assert!(!final_cfg.contains("[mcp.servers.pack-srv]"));
-    assert!(final_cfg.contains("# User comment preserved across bundle updates"));
+    assert!(!lock_path.exists());
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), raw_config);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn include_layers_and_scopes_isolate_client_resources_from_personal_harnesses() {
+    let base = std::env::temp_dir().join(format!("harsync-scopes-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let state_dir = base.join("state");
+    let cfg_dir = home.join(".config/harsync");
+    let acme_dir = home.join("git-acme");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(&acme_dir).unwrap();
+    std::fs::create_dir_all(home.join(".agents/skills/personal-skill")).unwrap();
+    std::fs::write(
+        home.join(".agents/skills/personal-skill/SKILL.md"),
+        "---\nname: personal-skill\n---\n",
+    )
+    .unwrap();
+    std::fs::write(home.join(".agents/AGENTS.md"), "# Personal\n").unwrap();
+    std::fs::write(acme_dir.join("AGENTS.md"), "# Acme Client\n").unwrap();
+
+    let root_cfg = cfg_dir.join("config.toml");
+    std::fs::write(
+        &root_cfg,
+        r#"#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.1.0/schema/config.schema.json
+
+[include]
+layers = ["local.toml"]
+scopes = ["~/git-*/harsync.toml"]
+
+[skills]
+source = "~/.agents/skills"
+
+[instructions]
+source = "~/.agents/AGENTS.md"
+
+[harnesses]
+claude = true
+kiro = true
+
+[mcp.personal-srv]
+command = "/bin/sh"
+args = ["-c", "true"]
+"#,
+    )
+    .unwrap();
+
+    // Per-machine layer disables kiro.
+    std::fs::write(
+        cfg_dir.join("local.toml"),
+        r#"
+[harnesses]
+kiro = false
+"#,
+    )
+    .unwrap();
+
+    // Per-tree client scope adds claude-acme, its own instructions, and an untargeted client MCP.
+    std::fs::write(
+        acme_dir.join("harsync.toml"),
+        r#"
+[harnesses]
+claude-acme = { agent = "claude", config_dir = "~/.claude-acme" }
+
+[instructions]
+source = "~/git-acme/AGENTS.md"
+
+[mcp.acme-srv]
+command = "/bin/sh"
+args = ["-c", "true"]
+"#,
+    )
+    .unwrap();
+
+    let sync = harsync_cmd()
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("HARSYNC_CONFIG", &root_cfg)
+        .env("HARSYNC_STATE_DIR", &state_dir)
+        .args(["sync", "--json"])
+        .output()
+        .expect("run scoped sync");
+    assert!(
+        sync.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&sync.stderr)
+    );
+
+    // Kiro was disabled by local.toml layer.
+    assert!(!home.join(".kiro").exists());
+
+    // Personal claude got personal skill, personal AGENTS.md, and ONLY personal-srv.
+    assert!(home.join(".claude/skills/personal-skill").is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap(),
+        "# Personal\n"
+    );
+    let claude_mcp = std::fs::read_to_string(home.join(".claude.json")).unwrap();
+    assert!(claude_mcp.contains("personal-srv"));
+    assert!(!claude_mcp.contains("acme-srv"));
+
+    // Client claude-acme did NOT receive personal skill or personal-srv, and GOT acme AGENTS.md + acme-srv!
+    assert!(!home.join(".claude-acme/skills/personal-skill").exists());
+    assert_eq!(
+        std::fs::read_to_string(home.join(".claude-acme/CLAUDE.md")).unwrap(),
+        "# Acme Client\n"
+    );
+    let acme_mcp = std::fs::read_to_string(home.join(".claude-acme/.claude.json")).unwrap();
+    assert!(acme_mcp.contains("acme-srv"));
+    assert!(!acme_mcp.contains("personal-srv"));
+
+    // Doctor reports loaded layers & scopes cleanly.
+    let doc = harsync_cmd()
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("HARSYNC_CONFIG", &root_cfg)
+        .env("HARSYNC_STATE_DIR", &state_dir)
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run scoped doctor");
+    assert!(doc.status.success());
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc.stdout).unwrap();
+    assert_eq!(doc_json["ok"], true);
+    assert_eq!(doc_json["loaded_layers"].as_array().unwrap().len(), 1);
+    assert_eq!(doc_json["loaded_scopes"].as_array().unwrap().len(), 1);
 
     let _ = std::fs::remove_dir_all(&base);
 }

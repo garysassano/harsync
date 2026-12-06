@@ -1,6 +1,6 @@
 # Configuration guide
 
-`harsync` reads one TOML file at `~/.config/harsync/config.toml` (overridden by `--config` or `$HARSYNC_CONFIG`, or `$XDG_CONFIG_HOME/harsync/config.toml` when `$XDG_CONFIG_HOME` is absolute).
+`harsync` reads one human-owned TOML file at `~/.config/harsync/config.toml` (overridden by `--config` or `$HARSYNC_CONFIG`, or `$XDG_CONFIG_HOME/harsync/config.toml` when `$XDG_CONFIG_HOME` is absolute). `harsync` never rewrites `config.toml` during sync or bundle updates; resolved bundle state lives in a sibling `harsync.lock` file.
 
 Start from a detected baseline for the harnesses already installed on your machine:
 
@@ -13,41 +13,58 @@ harsync init --write
 Add the `#:schema` directive on line 1 for editor autocompletion and `taplo check`:
 
 ```toml
-#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.1.0/schema/config.schema.json
+#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.2.0/schema/config.schema.json
 ```
 
-Validate the file offline at any time with `harsync config check`.
+Validate the file (together with any included layers and scopes) offline at any time with `harsync config check`.
 
 ## Harnesses and extra profiles
 
-Every harness you want managed lives under `[harnesses.<name>]`:
+Every harness you want managed lives in the `[harnesses]` registry as either `name = true`, `name = false` (equivalent to absent, useful for disabling a harness in a per-machine layer), or a table (`name = { ... }` or `[harnesses.<name>]`):
 
 ```toml
-[harnesses.claude]
-[harnesses.codex]
-[harnesses.opencode]
-[harnesses.antigravity]
-[harnesses.kiro]
-[harnesses.pi]
+[harnesses]
+claude = true
+codex = true
+opencode = true
+antigravity = { skills = true }
+kiro = true
+pi = true
+omp = { instructions = false }
+claude-work = { agent = "claude", config_dir = "~/.claude-work", skills = false, instructions = false }
 ```
 
-Each entry supports three optional booleans:
+Each harness table supports these optional fields:
 
+- `agent` + `config_dir`: required together for an extra profile on an account-capable harness (`claude`, `codex`, `opencode`, `pi`, `omp`).
 - `skills`: defaults to smart auto-detection (`false` when the harness natively scans `[skills].source`, `true` otherwise). Set `skills = true` or `skills = false` to override explicitly.
 - `instructions`: defaults to `true` for harnesses that support a global instruction file.
 - `mcp`: defaults to `true` for harnesses that support native MCP configuration.
 
-An additional profile for an account-capable harness (`claude`, `codex`, `opencode`, `pi`, `omp`) uses the exact same table with `agent` and `config_dir`:
+Declaring an extra profile makes `harsync` shell-independent: even when `mise` or `direnv` exports `CLAUDE_CONFIG_DIR=~/.claude-work`, plain `claude` continues syncing `~/.claude` while `claude-work` syncs `~/.claude-work`.
+
+## Composable includes: layers and scopes
+
+The root `config.toml` may declare `[include]` with two distinct mechanisms:
 
 ```toml
-[harnesses.claude-work]
-agent = "claude"
-config_dir = "~/.claude-work"
-skills = false
-instructions = false
+[include]
+layers = ["local.toml"]
+scopes = ["~/git-*/harsync.toml"]
 ```
 
-Declaring the profile makes `harsync` shell-independent: even when `mise` or `direnv` exports `CLAUDE_CONFIG_DIR=~/.claude-work`, plain `[harnesses.claude]` continues syncing `~/.claude` while `[harnesses.claude-work]` syncs `~/.claude-work`.
+- **`layers`** (per-machine overrides): optional files resolved relative to the root config directory (missing files are ignored). Entries replace root entries whole (`kiro = false` removes `kiro` on that machine).
+- **`scopes`** (per-tree additive configs, supporting `*` path wildcards): additive only — any harness, MCP server, or bundle name collision with the root, a layer, or another scope is an error naming both files.
+- **Scope isolation rule**: untargeted declarations fan out strictly within their own scope. Root `[mcp.*]`, `[skills]`, and `[instructions]` stay on root harnesses; a scope file's `[mcp.*]`, `[skills]`, and `[instructions]` stay on that scope's harnesses (so a client MCP server in `~/git-acme/harsync.toml` can never accidentally leak into personal harnesses, and vice versa). Crossing scope boundaries requires naming the target explicitly in `targets = [...]`.
+
+Only the root config file may contain `[include]` or `[settings]`. `harsync doctor` and `harsync config check` list every loaded layer and scope.
+
+## Global settings
+
+```toml
+[settings]
+live_timeout_secs = 20
+```
 
 ## Skills and global instructions
 
@@ -66,41 +83,42 @@ Global instructions are symlinked to each enabled harness's native path (such as
 
 ## MCP servers
 
-Servers declared under `[mcp.servers.<name>]` default to all declared harnesses with `mcp = true`. Narrow targeting with `targets = [...]` or `exclude_targets = [...]`:
+Servers live directly under `[mcp.<name>]` and default to all MCP-enabled harnesses in the same scope. Narrow targeting with `targets = [...]` or `exclude_targets = [...]`:
 
 ```toml
-[mcp.servers.docs]
-transport = "stdio"
+[mcp.docs]
 command = "npx"
 args = ["-y", "@example/docs-mcp@1.0.0"]
-env = { LOG_LEVEL = "info", DOCS_API_KEY = { from_env = "DOCS_API_KEY" } }
+pass_env = ["DOCS_API_KEY"]
+env = { LOG_LEVEL = "info" }
 
-[mcp.servers.remote]
-transport = "streamable-http"
+[mcp.remote]
 url = "https://mcp.example.com/v1"
 bearer_token_env = "REMOTE_MCP_TOKEN"
 exclude_targets = ["pi"]
 ```
 
-Secrets in sensitive environment variables or headers must use `{ from_env = "VAR_NAME" }` or `bearer_token_env = "VAR_NAME"`. `harsync` renders the native env-reference syntax required by each harness (`${VAR}`, `{env:VAR}`, or `env_vars` / `bearer_token_env_var`) and preserves comments in JSONC and TOML files.
+- `transport` is inferred from `command` (`stdio`) or `url` (`streamable-http`) when omitted.
+- Use `pass_env = ["VAR"]` for same-name environment pass-through (compatible with every harness including Codex `env_vars`), or `env = { TARGET = { from_env = "SOURCE" } }` when renaming.
+- Secrets in sensitive environment variables or headers must use `pass_env`, `{ from_env = "VAR" }`, or `bearer_token_env = "VAR"`. `harsync` renders the native env-reference syntax required by each harness (`${VAR}`, `{env:VAR}`, or `env_vars` / `bearer_token_env_var`) and preserves comments in JSONC and TOML files.
 
-## Agent Plugins bundles
+## Agent Plugins bundles and `harsync.lock`
 
 Declare bundles that conform to the [Agent Plugins](https://agent-plugins.org/) specification under `[bundles.<name>]`:
 
 ```toml
-[bundles.team-tools]
+[bundles.team-pack]
 source = "owner/repo"
-plugin = "team-tools"
+rev = "v1.4.0"
+skills = ["skill-a", "skill-b"]
+mcp = ["pack-srv"]
 
-[bundles.team-tools.skills]
-exclude = []
-
-[bundles.team-tools.mcp]
-include = ["docs"]
+[bundles.team-pack.overrides.pack-srv]
 exclude_targets = ["claude-work"]
+pass_env = ["PACK_TOKEN"]
 ```
 
-- Omitting `[bundles.<name>.skills]` or `[bundles.<name>.mcp]` installs nothing of that kind; set `exclude = []` to install all portable items (and pick up new upstream items on `harsync bundle update`).
-- Set `include = [...]` to opt in strictly to named items; new upstream items are reported without being auto-installed.
-- Locally hand-edited unpacked skills or MCP server entries are protected from overwrite or removal unless `--force` is passed.
+- `skills` and `mcp` are monomorphic lists of item names. Omitting either selects none of that kind; `["*"]` selects all current and future upstream items, optionally paired with `exclude_skills = [...]` or `exclude_mcp = [...]`.
+- `targets` / `exclude_targets` on `[bundles.<name>]` set default routing for all MCP servers supplied by the bundle; `[bundles.<name>.overrides.<server>]` overrides routing (`targets`, `exclude_targets`) or env/headers (`pass_env`, `env`, `headers`, `bearer_token_env`) for one bundled server.
+- `harsync bundle update` writes resolved commits, skill file digests, and full resolved MCP server definitions to a sibling `harsync.lock` next to the declaring config file (`~/.config/harsync/harsync.lock` or `~/git-acme/harsync.lock`) so upstream MCP changes are reviewable in version control without ever modifying `config.toml`.
+- A user `[mcp.<name>]` entry colliding with a bundle MCP server fails closed with an error naming both sources. Locally modified unpacked skills are protected from overwrite or removal unless `--force` is passed.

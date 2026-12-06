@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::config::Config;
 use crate::harnesses;
+use crate::lockfile::{EffectiveMcpServer, LockfileSet, resolve_effective_mcp_servers};
 use crate::mcp::render::{
     canonical_value_hash, managed_entry_hash, merge_with_unmanaged_fields, pi_server_key,
     render_entry,
@@ -228,6 +229,19 @@ pub fn plan_mcp(
     state: &State,
     resolutions: &[ResolutionSpec],
 ) -> anyhow::Result<McpPlan> {
+    let locks = LockfileSet::load_for_config(config)?;
+    let servers = resolve_effective_mcp_servers(config, &locks)?;
+    plan_mcp_with_servers(config, &servers, resolution, state, resolutions)
+}
+
+/// Builds a pure read-only [`McpPlan`] from pre-resolved effective MCP servers.
+pub fn plan_mcp_with_servers(
+    config: &Config,
+    servers: &BTreeMap<String, EffectiveMcpServer>,
+    resolution: &Resolution,
+    state: &State,
+    resolutions: &[ResolutionSpec],
+) -> anyhow::Result<McpPlan> {
     let mut res_map: BTreeMap<(String, String), ResolveAction> = BTreeMap::new();
     for spec in resolutions {
         let target_key = resolution
@@ -245,43 +259,45 @@ pub fn plan_mcp(
     > = BTreeMap::new();
     let mut pi_keys_by_target: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
 
-    if let Some(mcp_cfg) = &config.mcp {
-        for (server_name, server) in &mcp_cfg.servers {
-            let effective_targets =
-                config.effective_mcp_targets(server.targets.as_deref(), &server.exclude_targets);
-            for raw_target in &effective_targets {
-                let target = resolution.get(raw_target).ok_or_else(|| {
-                    Coded::new(
-                        Code::HarnessNotFound,
-                        format!("mcp.servers.{server_name}.targets: unknown target '{raw_target}'"),
-                    )
-                })?;
-                if !target.mcp_enabled || target.mcp_file.is_none() {
-                    continue;
-                }
-
-                // Enforce Pi `-`/`_` collision guard per target.
-                if target.agent == "pi" {
-                    let norm = pi_server_key(server_name);
-                    let seen = pi_keys_by_target.entry(target.name.clone()).or_default();
-                    if let Some(other) = seen.insert(norm, server_name.clone())
-                        && other != *server_name
-                    {
-                        return Err(anyhow::Error::new(Coded::new(
-                            Code::ConfigInvalid,
-                            format!(
-                                "mcp.servers.{server_name}: collides with '{other}' in Pi ('-' and '_' are equivalent)"
-                            ),
-                        )));
-                    }
-                }
-
-                let rendered = render_entry(&target.agent, server_name, server)?;
-                desired_by_target
-                    .entry(target.name.clone())
-                    .or_default()
-                    .insert(server_name.clone(), rendered);
+    for (server_name, eff) in servers {
+        let server = &eff.server;
+        let effective_targets = config.effective_mcp_targets_in_scope(
+            &eff.scope_id,
+            server.targets.as_deref(),
+            &server.exclude_targets,
+        );
+        for raw_target in &effective_targets {
+            let target = resolution.get(raw_target).ok_or_else(|| {
+                Coded::new(
+                    Code::HarnessNotFound,
+                    format!("mcp.{server_name}.targets: unknown target '{raw_target}'"),
+                )
+            })?;
+            if !target.mcp_enabled || target.mcp_file.is_none() {
+                continue;
             }
+
+            // Enforce Pi `-`/`_` collision guard per target.
+            if target.agent == "pi" {
+                let norm = pi_server_key(server_name);
+                let seen = pi_keys_by_target.entry(target.name.clone()).or_default();
+                if let Some(other) = seen.insert(norm, server_name.clone())
+                    && other != *server_name
+                {
+                    return Err(anyhow::Error::new(Coded::new(
+                        Code::ConfigInvalid,
+                        format!(
+                            "mcp.{server_name}: collides with '{other}' in Pi ('-' and '_' are equivalent)"
+                        ),
+                    )));
+                }
+            }
+
+            let rendered = render_entry(&target.agent, server_name, server)?;
+            desired_by_target
+                .entry(target.name.clone())
+                .or_default()
+                .insert(server_name.clone(), rendered);
         }
     }
 

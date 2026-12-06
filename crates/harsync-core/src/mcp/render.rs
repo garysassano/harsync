@@ -47,8 +47,9 @@ pub fn validate_server_for_client(
         validate_url(name, url)?;
     }
 
-    // Validate env and header values for secret safety and raw interpolation.
-    for (key, val) in &server.env {
+    // Validate env (including pass_env) and header values for secret safety and raw interpolation.
+    let eff_env = server.effective_env();
+    for (key, val) in &eff_env {
         validate_env_value(name, "env", key, val)?;
     }
     for (key, val) in &server.headers {
@@ -63,7 +64,7 @@ pub fn validate_server_for_client(
         "claude" => {
             if CLAUDE_RESERVED_NAMES.contains(&name) {
                 return Err(config_err(format!(
-                    "mcp.servers.{name}: '{name}' is reserved by Claude Code"
+                    "mcp.{name}: '{name}' is reserved by Claude Code"
                 )));
             }
             if server.url.is_some() {
@@ -71,7 +72,7 @@ pub fn validate_server_for_client(
                     && CLAUDE_WITHHELD_REMOTE_ENVS.contains(&var)
                 {
                     return Err(config_err(format!(
-                        "mcp.servers.{name}: Claude Code withholds {var} from remote MCP servers"
+                        "mcp.{name}: Claude Code withholds {var} from remote MCP servers"
                     )));
                 }
                 for val in server.headers.values() {
@@ -79,7 +80,7 @@ pub fn validate_server_for_client(
                         && CLAUDE_WITHHELD_REMOTE_ENVS.contains(&from_env.as_str())
                     {
                         return Err(config_err(format!(
-                            "mcp.servers.{name}: Claude Code withholds {from_env} from remote MCP headers"
+                            "mcp.{name}: Claude Code withholds {from_env} from remote MCP headers"
                         )));
                     }
                 }
@@ -88,15 +89,15 @@ pub fn validate_server_for_client(
         "omp" => {
             if name.len() > 100 {
                 return Err(config_err(format!(
-                    "mcp.servers.{name}: OMP server names must be at most 100 characters"
+                    "mcp.{name}: OMP server names must be at most 100 characters"
                 )));
             }
-            for (k, v) in server.env.iter().chain(server.headers.iter()) {
+            for (k, v) in eff_env.iter().chain(server.headers.iter()) {
                 if let EnvValue::Literal(s) = v
                     && s.starts_with('!')
                 {
                     return Err(config_err(format!(
-                        "mcp.servers.{name}.{k}: OMP refuses '!'-prefixed command literals"
+                        "mcp.{name}.{k}: OMP refuses '!'-prefixed command literals"
                     )));
                 }
             }
@@ -104,39 +105,38 @@ pub fn validate_server_for_client(
         "pi" => {
             if name.contains('.') {
                 return Err(config_err(format!(
-                    "mcp.servers.{name}: Pi server names cannot contain '.'"
+                    "mcp.{name}: Pi server names cannot contain '.'"
                 )));
             }
-            for (k, v) in server.env.iter().chain(server.headers.iter()) {
+            for (k, v) in eff_env.iter().chain(server.headers.iter()) {
                 if let EnvValue::Literal(s) = v
                     && (s.starts_with('!') || s.contains("$env:"))
                 {
                     return Err(config_err(format!(
-                        "mcp.servers.{name}.{k}: Pi refuses '!' or '$env:' literals"
+                        "mcp.{name}.{k}: Pi refuses '!' or '$env:' literals"
                     )));
                 }
             }
         }
         "antigravity" => {
             if server.bearer_token_env.is_some()
-                || server
-                    .env
+                || eff_env
                     .values()
                     .chain(server.headers.values())
                     .any(|v| matches!(v, EnvValue::FromEnv { .. }))
             {
                 return Err(config_err(format!(
-                    "mcp.servers.{name}: Antigravity does not support environment-variable references in MCP configs"
+                    "mcp.{name}: Antigravity does not support environment-variable references in MCP configs"
                 )));
             }
         }
         "codex" => {
-            for (k, v) in &server.env {
+            for (k, v) in &eff_env {
                 if let EnvValue::FromEnv { from_env } = v
                     && k != from_env
                 {
                     return Err(config_err(format!(
-                        "mcp.servers.{name}.env.{k}: Codex env_vars requires key '{k}' to match from_env '{from_env}'"
+                        "mcp.{name}.env.{k}: Codex env_vars requires key '{k}' to match from_env '{from_env}'"
                     )));
                 }
             }
@@ -196,8 +196,9 @@ pub fn render_entry(
                 let mut cmd = vec![Value::String(server.command.clone().unwrap_or_default())];
                 cmd.extend(server.args.iter().cloned().map(Value::String));
                 entry.insert("command".into(), Value::Array(cmd));
-                if !server.env.is_empty() {
-                    let env_map = render_string_map(&server.env, "{env:", "}");
+                let eff_env = server.effective_env();
+                if !eff_env.is_empty() {
+                    let env_map = render_string_map(&eff_env, "{env:", "}");
                     entry.insert("environment".into(), Value::Object(env_map));
                 }
             } else {
@@ -219,13 +220,13 @@ pub fn render_entry(
                 }
                 let mut literal_env = Map::new();
                 let mut env_vars = Vec::new();
-                for (k, v) in &server.env {
+                for (k, v) in server.effective_env() {
                     match v {
                         EnvValue::Literal(s) => {
-                            literal_env.insert(k.clone(), Value::String(s.clone()));
+                            literal_env.insert(k, Value::String(s));
                         }
                         EnvValue::FromEnv { from_env } => {
-                            env_vars.push(from_env.clone());
+                            env_vars.push(from_env);
                         }
                     }
                 }
@@ -283,7 +284,7 @@ pub fn render_entry(
         for (k, v) in opt_map {
             if managed.contains(k.as_str()) || entry.contains_key(k) {
                 return Err(config_err(format!(
-                    "mcp.servers.{name}.options.{opt_agent}.{k}: cannot override managed field '{k}'"
+                    "mcp.{name}.options.{opt_agent}.{k}: cannot override managed field '{k}'"
                 )));
             }
             validate_option_value(name, opt_agent, k, v)?;
@@ -478,10 +479,11 @@ fn insert_stdio_standard(
             Value::Array(server.args.iter().cloned().map(Value::String).collect()),
         );
     }
-    if !server.env.is_empty() {
+    let eff_env = server.effective_env();
+    if !eff_env.is_empty() {
         entry.insert(
             "env".into(),
-            Value::Object(render_string_map(&server.env, env_prefix, env_suffix)),
+            Value::Object(render_string_map(&eff_env, env_prefix, env_suffix)),
         );
     }
 }
@@ -497,11 +499,12 @@ fn insert_stdio_literals(entry: &mut NativeEntry, server: &McpServerConfig) {
             Value::Array(server.args.iter().cloned().map(Value::String).collect()),
         );
     }
-    if !server.env.is_empty() {
+    let eff_env = server.effective_env();
+    if !eff_env.is_empty() {
         let mut map = Map::new();
-        for (k, v) in &server.env {
+        for (k, v) in eff_env {
             if let EnvValue::Literal(s) = v {
-                map.insert(k.clone(), Value::String(s.clone()));
+                map.insert(k, Value::String(s));
             }
         }
         if !map.is_empty() {
@@ -598,7 +601,7 @@ fn validate_env_var_name(server: &str, field: &str, var: &str) -> anyhow::Result
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
     if !ok {
         return Err(config_err(format!(
-            "mcp.servers.{server}.{field}: invalid environment variable name '{var}'"
+            "mcp.{server}.{field}: invalid environment variable name '{var}'"
         )));
     }
     Ok(())
@@ -617,12 +620,12 @@ fn validate_env_value(
         EnvValue::Literal(raw) => {
             if has_raw_interpolation(raw) {
                 return Err(config_err(format!(
-                    "mcp.servers.{server}.{section}.{key}: use {{ from_env = \"VAR\" }} instead of raw interpolation syntax"
+                    "mcp.{server}.{section}.{key}: use {{ from_env = \"VAR\" }} instead of raw interpolation syntax"
                 )));
             }
             if is_sensitive_key(key) {
                 return Err(config_err(format!(
-                    "mcp.servers.{server}.{section}.{key}: sensitive value must use {{ from_env = \"VAR\" }}, not a plaintext literal"
+                    "mcp.{server}.{section}.{key}: sensitive value must use {{ from_env = \"VAR\" }}, not a plaintext literal"
                 )));
             }
             Ok(())
@@ -634,25 +637,21 @@ fn validate_url(server: &str, url: &str) -> anyhow::Result<()> {
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
-        .ok_or_else(|| {
-            config_err(format!(
-                "mcp.servers.{server}.url: must use http:// or https://"
-            ))
-        })?;
+        .ok_or_else(|| config_err(format!("mcp.{server}.url: must use http:// or https://")))?;
     if rest.contains('#') {
         return Err(config_err(format!(
-            "mcp.servers.{server}.url: URL fragments are not allowed"
+            "mcp.{server}.url: URL fragments are not allowed"
         )));
     }
     let authority = rest.split(['/', '?']).next().unwrap_or("");
     if authority.is_empty() {
         return Err(config_err(format!(
-            "mcp.servers.{server}.url: URL must include a host"
+            "mcp.{server}.url: URL must include a host"
         )));
     }
     if authority.contains('@') {
         return Err(config_err(format!(
-            "mcp.servers.{server}.url: URL userinfo/credentials are not allowed"
+            "mcp.{server}.url: URL userinfo/credentials are not allowed"
         )));
     }
     if let Some((_, query)) = rest.split_once('?') {
@@ -660,7 +659,7 @@ fn validate_url(server: &str, url: &str) -> anyhow::Result<()> {
             let param_key = pair.split('=').next().unwrap_or("");
             if is_sensitive_key(param_key) {
                 return Err(config_err(format!(
-                    "mcp.servers.{server}.url: sensitive query parameter '{param_key}' is not allowed in URL"
+                    "mcp.{server}.url: sensitive query parameter '{param_key}' is not allowed in URL"
                 )));
             }
         }
@@ -676,7 +675,7 @@ fn validate_option_value(
 ) -> anyhow::Result<()> {
     if value.is_null() {
         return Err(config_err(format!(
-            "mcp.servers.{server}.options.{agent}.{key}: null values are not allowed"
+            "mcp.{server}.options.{agent}.{key}: null values are not allowed"
         )));
     }
     if let Some(s) = value.as_str()
@@ -684,14 +683,14 @@ fn validate_option_value(
         && !is_pure_env_ref(s)
     {
         return Err(config_err(format!(
-            "mcp.servers.{server}.options.{agent}.{key}: sensitive option cannot hold a plaintext secret"
+            "mcp.{server}.options.{agent}.{key}: sensitive option cannot hold a plaintext secret"
         )));
     }
     if let Some(arr) = value.as_array()
         && arr.iter().any(Value::is_object)
     {
         return Err(config_err(format!(
-            "mcp.servers.{server}.options.{agent}.{key}: arrays of objects are not supported in options"
+            "mcp.{server}.options.{agent}.{key}: arrays of objects are not supported in options"
         )));
     }
     Ok(())
@@ -744,17 +743,17 @@ mod tests {
 [harnesses.pi]
 [harnesses.omp]
 
-[mcp.servers.docs]
+[mcp.docs]
 transport = "stdio"
 command = "npx"
 args = ["-y", "@example/docs-mcp@1.0.0"]
 
-[mcp.servers.docs.options.opencode]
+[mcp.docs.options.opencode]
 protocol = "legacy"
 "#,
         )
         .unwrap();
-        let srv = &cfg.mcp.unwrap().servers["docs"];
+        let srv = &cfg.mcp["docs"];
 
         let claude = render_entry("claude", "docs", srv).unwrap();
         assert_eq!(claude.entry["type"], json!("stdio"));
@@ -797,14 +796,14 @@ protocol = "legacy"
 [harnesses.pi]
 [harnesses.omp]
 
-[mcp.servers.remote]
+[mcp.remote]
 transport = "streamable-http"
 url = "https://mcp.example.com/v1"
 bearer_token_env = "API_TOKEN"
 "#,
         )
         .unwrap();
-        let srv = &cfg.mcp.unwrap().servers["remote"];
+        let srv = &cfg.mcp["remote"];
 
         let claude = render_entry("claude", "remote", srv).unwrap();
         assert_eq!(claude.entry["type"], json!("http"));
@@ -831,30 +830,23 @@ bearer_token_env = "API_TOKEN"
     fn refuses_plaintext_secrets_and_claude_reserved_names() {
         let secret_cfg = Config::parse(
             r#"
-[mcp.servers.bad]
+[mcp.bad]
 command = "demo"
-[mcp.servers.bad.env]
+[mcp.bad.env]
 API_TOKEN = "sk-plain-secret"
 "#,
         )
         .unwrap();
-        assert!(render_entry("claude", "bad", &secret_cfg.mcp.unwrap().servers["bad"]).is_err());
+        assert!(render_entry("claude", "bad", &secret_cfg.mcp["bad"]).is_err());
 
         let reserved_cfg = Config::parse(
             r#"
-[mcp.servers.workspace]
+[mcp.workspace]
 command = "demo"
 "#,
         )
         .unwrap();
-        assert!(
-            render_entry(
-                "claude",
-                "workspace",
-                &reserved_cfg.mcp.unwrap().servers["workspace"]
-            )
-            .is_err()
-        );
+        assert!(render_entry("claude", "workspace", &reserved_cfg.mcp["workspace"]).is_err());
     }
 
     #[test]
