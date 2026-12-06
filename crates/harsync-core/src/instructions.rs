@@ -617,12 +617,11 @@ fn remove_file_or_symlink(path: &Path) -> anyhow::Result<()> {
     fs::remove_file(path).with_context(|| format!("removing {}", path.display()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::resolve::resolve_targets;
 
-    #[cfg(unix)]
     #[test]
     fn links_global_instructions_backs_up_origin_preserves_drift_and_restores() {
         let tmp = tempfile::tempdir().unwrap();
@@ -703,7 +702,6 @@ targets = []
         assert!(!home.join(".kiro/steering/AGENTS.md").exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn skips_directory_in_the_way_and_honors_account_instructions_flag() {
         let tmp = tempfile::tempdir().unwrap();
