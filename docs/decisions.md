@@ -48,3 +48,7 @@ OpenCode 2 nests MCP servers under `mcp.servers.<name>` and ignores per-server f
 ## 10. Alternative MCP delivery (such as `openai/mcpfs`)
 
 Tools such as [openai/mcpfs](https://github.com/openai/mcpfs) project MCP servers as a read-only Linux FUSE / virtio-fs filesystem (`tools/`, `resources/`, `skills/`) so agents invoke tools through standard shell commands without loading large JSON tool schemas into every turn or depending on divergent native MCP clients. `harsync` does not embed a runtime FUSE daemon, because `mcpfs` is Linux-only and orthogonal to config syncing; instead `harsync mcp export` projects effective MCP declarations to standard portable `mcp.json`, and `harsync mcp import` converts any `mcp.json` into `[mcp.<name>]` TOML.
+
+## 11. Cargo's unused-manifest lints are denied
+
+Rust 1.100 stabilised Cargo's own lints (`[lints.cargo]`). The workspace denies `unused_dependencies`, `unused_workspace_dependencies` and `unused_workspace_package_fields`: they warn by default, and `RUSTFLAGS=-D warnings` in CI applies only to rustc, so a dead manifest entry would pass unseen. `unused_dependencies` does not check `[dev-dependencies]`; `cargo shear` covers those in an occasional manual sweep.
