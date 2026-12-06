@@ -401,7 +401,7 @@ pub fn sync_bundle(
                 next_skills_state.insert(rel_path, want_hashes);
             } else {
                 let cur_hashes = compute_dir_file_hashes(&dest_dir)?;
-                if cur_hashes == want_hashes {
+                if file_hashes_equal(&cur_hashes, &want_hashes) {
                     report_items.push(BundleItemReport {
                         kind: "skill",
                         name: rel_path.clone(),
@@ -410,7 +410,7 @@ pub fn sync_bundle(
                     });
                     next_skills_state.insert(rel_path, want_hashes);
                 } else if let Some(prev_h) = prev_hashes
-                    && &cur_hashes != prev_h
+                    && !file_hashes_equal(&cur_hashes, prev_h)
                     && !force
                 {
                     report_items.push(BundleItemReport {
@@ -448,7 +448,7 @@ pub fn sync_bundle(
                 continue;
             }
             let cur_hashes = compute_dir_file_hashes(&dest_dir)?;
-            if &cur_hashes != prev_h && !force {
+            if !file_hashes_equal(&cur_hashes, prev_h) && !force {
                 report_items.push(BundleItemReport {
                     kind: "skill",
                     name: old_rel.clone(),
@@ -606,7 +606,7 @@ pub fn remove_bundle(
                 continue;
             }
             let cur_h = compute_dir_file_hashes(&dest)?;
-            if &cur_h != prev_h && !force {
+            if !file_hashes_equal(&cur_h, prev_h) && !force {
                 items.push(BundleItemReport {
                     kind: "skill",
                     name: rel_path.clone(),
@@ -655,10 +655,22 @@ fn detect_local_bundle_drift(
             let dir = root.join(rel);
             if !dir.exists() {
                 missing = true;
-            } else if compute_dir_file_hashes(&dir).ok().as_ref() != Some(expected_hashes) {
+            } else if compute_dir_file_hashes(&dir)
+                .ok()
+                .is_none_or(|cur| !file_hashes_equal(&cur, expected_hashes))
+            {
                 drift = true;
             }
         }
+    }
+
+    if prev_lock
+        .skills
+        .values()
+        .flat_map(BTreeMap::values)
+        .any(|digest| !digest.starts_with("sha256:"))
+    {
+        drift = true;
     }
 
     for (mcp_name, expected_hash) in &prev.mcps {
@@ -1550,10 +1562,23 @@ fn collect_hashes(
                 .to_string_lossy()
                 .replace('\\', "/");
             let bytes = fs::read(&path)?;
-            out.insert(rel, sha256_hex(&bytes));
+            out.insert(rel, format!("sha256:{}", sha256_hex(&bytes)));
         }
     }
     Ok(())
+}
+
+/// Compares two per-file hash maps while ignoring an optional `sha256:` prefix
+/// so legacy unprefixed records compare equal to prefixed `sha256:` digests.
+fn file_hashes_equal(a: &BTreeMap<String, String>, b: &BTreeMap<String, String>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().all(|(k, va)| {
+        b.get(k).is_some_and(|vb| {
+            va.strip_prefix("sha256:").unwrap_or(va) == vb.strip_prefix("sha256:").unwrap_or(vb)
+        })
+    })
 }
 
 fn prune_empty_parents(mut dir: Option<&Path>, stop_at: &Path) {
@@ -1903,5 +1928,27 @@ skills = ["*"]
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn dir_file_hashes_use_sha256_prefix_and_compare_equal_to_legacy_unprefixed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("skill");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("troubleshooting-credentials.md"), "example doc").unwrap();
+
+        let hashes = compute_dir_file_hashes(&dir).unwrap();
+        let digest = &hashes["troubleshooting-credentials.md"];
+        assert!(
+            digest.starts_with("sha256:"),
+            "expected sha256: prefix, got {digest}"
+        );
+
+        let mut legacy = BTreeMap::new();
+        legacy.insert(
+            "troubleshooting-credentials.md".to_string(),
+            digest.strip_prefix("sha256:").unwrap().to_string(),
+        );
+        assert!(file_hashes_equal(&hashes, &legacy));
     }
 }

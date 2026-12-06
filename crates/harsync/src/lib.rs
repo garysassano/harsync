@@ -249,7 +249,7 @@ fn cmd_diff(args: &Cli, only: Option<Scope>) -> anyhow::Result<ExitCode> {
 
     if let Some(sp) = &report.skills {
         for tp in &sp.targets {
-            if tp.disabled {
+            if tp.disabled && tp.entries.is_empty() {
                 continue;
             }
             for entry in &tp.entries {
