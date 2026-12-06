@@ -5,6 +5,7 @@ pub mod apply;
 pub mod backups;
 pub mod format_jsonc;
 pub mod format_toml;
+pub mod live;
 pub mod plan;
 pub mod redact;
 pub mod render;
