@@ -2,8 +2,9 @@
 
 pub mod cli;
 
-use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -13,15 +14,19 @@ use harsync_core::bundles::{
     BundleCheckReport, BundleItemAction, BundleItemReport, discover_source, remove_bundle,
     sync_bundle,
 };
-use harsync_core::config::{self, McpServerConfig, SchemaHeaderStatus, apply_bundle_config_edits};
+use harsync_core::config::{self, SchemaHeaderStatus};
 use harsync_core::doctor::{DoctorSeverity, run_doctor};
 use harsync_core::engine::{
-    SyncOptions, build_status, export_portable_mcp_json, plan_sync, render_starter_config, run_sync,
+    SyncOptions, build_status, export_portable_mcp_json, import_portable_mcp_json, plan_sync,
+    render_starter_config, run_sync,
 };
 use harsync_core::instructions::InstructionAction;
+use harsync_core::lockfile::{LockfileSet, resolve_effective_mcp_servers};
 use harsync_core::mcp::apply::restore_mcp_backup;
 use harsync_core::mcp::backups::list_backups;
-use harsync_core::mcp::live::{CheckOptions, FindingLevel, check_mcp_servers, check_mcp_static};
+use harsync_core::mcp::live::{
+    CheckOptions, DEFAULT_LIVE_TIMEOUT, FindingLevel, check_mcp_servers, check_mcp_static,
+};
 use harsync_core::mcp::plan::{McpChangeKind, ParkedNotice, ResolutionSpec};
 use harsync_core::skills::SkillEntryAction;
 use harsync_core::state::atomic_write_private;
@@ -76,6 +81,7 @@ fn run(args: &Cli) -> anyhow::Result<ExitCode> {
                 names,
             } => cmd_mcp_check(args, *live, *accept_tools, *timeout, names),
             McpCommand::Export { names } => cmd_mcp_export(args, names),
+            McpCommand::Import { path } => cmd_mcp_import(path),
             McpCommand::Backups { command } => match command {
                 BackupsCommand::List => cmd_mcp_backups_list(args),
                 BackupsCommand::Restore { id } => cmd_mcp_backups_restore(args, id),
@@ -163,7 +169,7 @@ fn cmd_sync(
 ) -> anyhow::Result<ExitCode> {
     let env = Env::from_process()?;
     let path = env.config_path(args.config.as_deref());
-    let (cfg, _) = Config::load(&path)?;
+    let (cfg, _) = Config::load_with_includes(&path, &env)?;
     let store = StateStore::new(env.state_dir());
 
     let resolutions: Vec<ResolutionSpec> = raw_resolutions
@@ -228,7 +234,7 @@ fn cmd_sync(
 fn cmd_diff(args: &Cli, only: Option<Scope>) -> anyhow::Result<ExitCode> {
     let env = Env::from_process()?;
     let path = env.config_path(args.config.as_deref());
-    let (cfg, _) = Config::load(&path)?;
+    let (cfg, _) = Config::load_with_includes(&path, &env)?;
     let store = StateStore::new(env.state_dir());
 
     let plan = plan_sync(&cfg, &store, &env, only.map(Into::into), &[])?;
@@ -394,7 +400,7 @@ fn cmd_diff(args: &Cli, only: Option<Scope>) -> anyhow::Result<ExitCode> {
 fn cmd_status(args: &Cli) -> anyhow::Result<ExitCode> {
     let env = Env::from_process()?;
     let path = env.config_path(args.config.as_deref());
-    let (cfg, _) = Config::load(&path)?;
+    let (cfg, _) = Config::load_with_includes(&path, &env)?;
     let store = StateStore::new(env.state_dir());
 
     let report = build_status(&cfg, &store, &env)?;
@@ -477,15 +483,21 @@ fn cmd_status(args: &Cli) -> anyhow::Result<ExitCode> {
             .max(12)
             + 2;
         for srv in &report.mcp_servers {
+            let prov = if srv.provenance == "user" {
+                String::new()
+            } else {
+                format!(" [{}]", srv.provenance)
+            };
             let cost = match (srv.cached_tools, srv.cached_tokens) {
                 (Some(tools), Some(tokens)) => format!(" [{tools} tools, ~{tokens} tokens]"),
                 _ => String::new(),
             };
             println!(
-                "  {:<w_name$}{:<17}targets={}{}",
+                "  {:<w_name$}{:<17}targets={}{}{}",
                 srv.name,
                 srv.transport,
                 srv.targets.join(","),
+                prov,
                 cost
             );
         }
@@ -522,24 +534,32 @@ fn cmd_doctor(args: &Cli) -> anyhow::Result<ExitCode> {
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
-    } else if report.findings.is_empty() {
-        println!("OK (0 errors, 0 warnings)");
     } else {
-        for f in &report.findings {
-            let tag = match f.severity {
-                DoctorSeverity::Error => "error",
-                DoctorSeverity::Warning => "warn ",
-                DoctorSeverity::Info => "info ",
-            };
-            match &f.target {
-                Some(target) => println!("[{tag}] {} ({target}): {}", f.area, f.message),
-                None => println!("[{tag}] {}: {}", f.area, f.message),
-            }
+        if !report.loaded_layers.is_empty() {
+            println!("Layers: {}", report.loaded_layers.join(", "));
         }
-        println!(
-            "Summary: {} error(s), {} warning(s), {} info",
-            report.errors, report.warnings, report.infos
-        );
+        if !report.loaded_scopes.is_empty() {
+            println!("Scopes: {}", report.loaded_scopes.join(", "));
+        }
+        if report.findings.is_empty() {
+            println!("OK (0 errors, 0 warnings)");
+        } else {
+            for f in &report.findings {
+                let tag = match f.severity {
+                    DoctorSeverity::Error => "error",
+                    DoctorSeverity::Warning => "warn ",
+                    DoctorSeverity::Info => "info ",
+                };
+                match &f.target {
+                    Some(target) => println!("[{tag}] {} ({target}): {}", f.area, f.message),
+                    None => println!("[{tag}] {}: {}", f.area, f.message),
+                }
+            }
+            println!(
+                "Summary: {} error(s), {} warning(s), {} info",
+                report.errors, report.warnings, report.infos
+            );
+        }
     }
 
     Ok(if report.ok {
@@ -553,7 +573,7 @@ fn cmd_mcp_check(
     args: &Cli,
     live: bool,
     accept_tools: bool,
-    timeout_secs: u64,
+    timeout_secs: Option<u64>,
     names: &[String],
 ) -> anyhow::Result<ExitCode> {
     if accept_tools && !live {
@@ -565,9 +585,14 @@ fn cmd_mcp_check(
 
     let env = Env::from_process()?;
     let path = env.config_path(args.config.as_deref());
-    let (cfg, _) = Config::load(&path)?;
+    let (cfg, _) = Config::load_with_includes(&path, &env)?;
     let resolution = resolve_targets(&cfg, &env)?;
     let store = StateStore::new(env.state_dir());
+
+    let effective_timeout = timeout_secs
+        .or_else(|| cfg.settings.as_ref().and_then(|s| s.live_timeout_secs))
+        .map(|s| Duration::from_secs(s.max(1)))
+        .unwrap_or(DEFAULT_LIVE_TIMEOUT);
 
     let report = if live {
         let mut state = store.load_readonly()?;
@@ -575,7 +600,7 @@ fn cmd_mcp_check(
         let opts = CheckOptions {
             live: true,
             accept_tools,
-            timeout: Duration::from_secs(timeout_secs.max(1)),
+            timeout: effective_timeout,
             names: names.to_vec(),
             client_version: VERSION.to_string(),
         };
@@ -596,9 +621,8 @@ fn cmd_mcp_check(
             let lock = store.try_lock()?;
             if rep.pins_changed {
                 let mut locked_state = store.recover_and_load(&lock)?;
-                for (srv_name, pins) in state.tool_pins {
-                    locked_state.tool_pins.insert(srv_name, pins);
-                }
+                locked_state.tool_pins = state.tool_pins;
+                locked_state.mcp_provenance = state.mcp_provenance;
                 store.save_state(&lock, &locked_state)?;
             }
             if rep.cache_changed {
@@ -653,9 +677,24 @@ fn cmd_mcp_check(
 fn cmd_mcp_export(args: &Cli, names: &[String]) -> anyhow::Result<ExitCode> {
     let env = Env::from_process()?;
     let path = env.config_path(args.config.as_deref());
-    let (cfg, _) = Config::load(&path)?;
+    let (cfg, _) = Config::load_with_includes(&path, &env)?;
     let exported = export_portable_mcp_json(&cfg, names)?;
     println!("{}", serde_json::to_string_pretty(&exported)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_mcp_import(path: &Path) -> anyhow::Result<ExitCode> {
+    let raw = if path.as_os_str() == "-" {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .context("reading mcp.json from stdin")?;
+        buf
+    } else {
+        fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?
+    };
+    let toml_out = import_portable_mcp_json(&raw)?;
+    print!("{toml_out}");
     Ok(ExitCode::SUCCESS)
 }
 
@@ -764,7 +803,7 @@ fn cmd_bundle_update(
 ) -> anyhow::Result<ExitCode> {
     let env = Env::from_process()?;
     let path = env.config_path(args.config.as_deref());
-    let (mut cfg, raw) = Config::load(&path)?;
+    let (cfg, _) = Config::load_with_includes(&path, &env)?;
     let store = StateStore::new(env.state_dir());
 
     for req in names {
@@ -792,37 +831,27 @@ fn cmd_bundle_update(
         return Ok(ExitCode::SUCCESS);
     }
 
-    let before_mcps: BTreeMap<String, McpServerConfig> = cfg
-        .mcp
-        .as_ref()
-        .map(|m| m.servers.clone())
-        .unwrap_or_default();
-
+    let mut locks = LockfileSet::load_for_config(&cfg)?;
     let mut reports: Vec<BundleCheckReport> = Vec::new();
 
     if dry_run {
         let mut state = store.load_readonly()?;
         for (name, bundle) in &selected {
-            let rep = sync_bundle(name, bundle, &mut cfg, &mut state, &env, true, force)?;
+            let rep = sync_bundle(
+                name, bundle, &cfg, &mut locks, &mut state, &env, true, force,
+            )?;
             reports.push(rep);
         }
     } else {
         let lock = store.try_lock()?;
         let mut state = store.recover_and_load(&lock)?;
         for (name, bundle) in &selected {
-            let rep = sync_bundle(name, bundle, &mut cfg, &mut state, &env, false, force)?;
+            let rep = sync_bundle(
+                name, bundle, &cfg, &mut locks, &mut state, &env, false, force,
+            )?;
             reports.push(rep);
         }
-        let after_mcps: BTreeMap<String, McpServerConfig> = cfg
-            .mcp
-            .as_ref()
-            .map(|m| m.servers.clone())
-            .unwrap_or_default();
-        let mcp_diff = compute_mcp_config_diff(&before_mcps, &after_mcps);
-        if !mcp_diff.is_empty() {
-            let updated_toml = apply_bundle_config_edits(&raw, &mcp_diff, None, &env.home)?;
-            atomic_write_private(&path, updated_toml.as_bytes())?;
-        }
+        locks.save_all()?;
         store.save_state(&lock, &state)?;
     }
 
@@ -847,13 +876,13 @@ fn cmd_bundle_update(
             print_bundle_items(&rep.items);
             if !rep.new_skills.is_empty() {
                 println!(
-                    "  new upstream skills not in include: {}",
+                    "  new upstream skills not selected: {}",
                     rep.new_skills.join(", ")
                 );
             }
             if !rep.new_mcps.is_empty() {
                 println!(
-                    "  new upstream MCP servers not in include: {}",
+                    "  new upstream MCP servers not selected: {}",
                     rep.new_mcps.join(", ")
                 );
             }
@@ -865,35 +894,25 @@ fn cmd_bundle_update(
 fn cmd_bundle_remove(args: &Cli, force: bool, name: &str) -> anyhow::Result<ExitCode> {
     let env = Env::from_process()?;
     let path = env.config_path(args.config.as_deref());
-    let (mut cfg, raw) = Config::load(&path)?;
+    let (cfg, _) = Config::load_with_includes(&path, &env)?;
     let store = StateStore::new(env.state_dir());
 
     let lock = store.try_lock()?;
     let mut state = store.recover_and_load(&lock)?;
+    let mut locks = LockfileSet::load_for_config(&cfg)?;
 
-    if !cfg.bundles.contains_key(name) && !state.bundles.contains_key(name) {
+    if !cfg.bundles.contains_key(name)
+        && !state.bundles.contains_key(name)
+        && locks.get_bundle(&cfg, name).is_none()
+    {
         return Err(anyhow::Error::new(
             Coded::new(Code::ConfigInvalid, format!("unknown bundle '{name}'"))
                 .with("bundle", name),
         ));
     }
 
-    let before_mcps: BTreeMap<String, McpServerConfig> = cfg
-        .mcp
-        .as_ref()
-        .map(|m| m.servers.clone())
-        .unwrap_or_default();
-
-    let items = remove_bundle(name, &mut cfg, &mut state, &env, force)?;
-
-    let after_mcps: BTreeMap<String, McpServerConfig> = cfg
-        .mcp
-        .as_ref()
-        .map(|m| m.servers.clone())
-        .unwrap_or_default();
-    let mcp_diff = compute_mcp_config_diff(&before_mcps, &after_mcps);
-    let updated_toml = apply_bundle_config_edits(&raw, &mcp_diff, Some(name), &env.home)?;
-    atomic_write_private(&path, updated_toml.as_bytes())?;
+    let items = remove_bundle(name, &cfg, &mut locks, &mut state, &env, force)?;
+    locks.save_all()?;
     store.save_state(&lock, &state)?;
 
     if args.json {
@@ -912,26 +931,13 @@ fn cmd_bundle_remove(args: &Cli, force: bool, name: &str) -> anyhow::Result<Exit
     } else {
         println!("Removed bundle '{name}':");
         print_bundle_items(&items);
+        if cfg.bundles.contains_key(name) {
+            eprintln!(
+                "note: remove [bundles.{name}] from config.toml if you no longer want it managed."
+            );
+        }
     }
     Ok(ExitCode::SUCCESS)
-}
-
-fn compute_mcp_config_diff(
-    before: &BTreeMap<String, McpServerConfig>,
-    after: &BTreeMap<String, McpServerConfig>,
-) -> BTreeMap<String, Option<McpServerConfig>> {
-    let mut diff = BTreeMap::new();
-    for (k, v) in after {
-        if before.get(k) != Some(v) {
-            diff.insert(k.clone(), Some(v.clone()));
-        }
-    }
-    for k in before.keys() {
-        if !after.contains_key(k) {
-            diff.insert(k.clone(), None);
-        }
-    }
-    diff
 }
 
 fn print_bundle_items(items: &[BundleItemReport]) {
@@ -961,6 +967,10 @@ struct ConfigCheckOutput {
     schema_header: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     suggested_schema_header: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    loaded_layers: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    loaded_scopes: Vec<String>,
     harnesses: usize,
     mcp_servers: usize,
     bundles: usize,
@@ -971,8 +981,10 @@ struct ConfigCheckOutput {
 fn cmd_config_check(args: &Cli) -> anyhow::Result<ExitCode> {
     let env = Env::from_process()?;
     let path = env.config_path(args.config.as_deref());
-    let (cfg, raw) = Config::load(&path)?;
+    let (cfg, raw) = Config::load_with_includes(&path, &env)?;
     let resolution = resolve_targets(&cfg, &env)?;
+    let locks = LockfileSet::load_for_config(&cfg)?;
+    let effective_mcps = resolve_effective_mcp_servers(&cfg, &locks)?;
     let header = config::check_schema_header(&raw, VERSION);
 
     let (schema_header, suggested_schema_header) = match header {
@@ -986,8 +998,20 @@ fn cmd_config_check(args: &Cli) -> anyhow::Result<ExitCode> {
         ok: true,
         schema_header,
         suggested_schema_header,
-        harnesses: cfg.harnesses.len(),
-        mcp_servers: cfg.mcp.as_ref().map_or(0, |m| m.servers.len()),
+        loaded_layers: cfg
+            .provenance
+            .loaded_layers
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect(),
+        loaded_scopes: cfg
+            .provenance
+            .loaded_scopes
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect(),
+        harnesses: cfg.enabled_harnesses().len(),
+        mcp_servers: effective_mcps.len(),
         bundles: cfg.bundles.len(),
         notices: resolution.notices,
     };

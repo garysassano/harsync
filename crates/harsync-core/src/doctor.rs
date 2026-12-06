@@ -5,10 +5,11 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::bundles::{compute_dir_file_hashes, hash_mcp_server, selection_fingerprint};
+use crate::bundles::{compute_dir_file_hashes, selection_fingerprint};
 use crate::config::{Config, SchemaHeaderStatus, check_schema_header};
 use crate::engine::plan_sync;
 use crate::instructions::InstructionAction;
+use crate::lockfile::{LockfileSet, resolve_effective_mcp_servers};
 use crate::mcp::live::{FindingLevel, check_mcp_static};
 use crate::paths::{Env, expand_home};
 use crate::resolve::EnvNotice;
@@ -52,12 +53,22 @@ pub struct DoctorReport {
     pub warnings: usize,
     /// Number of informational findings.
     pub infos: usize,
+    /// Per-machine layer files loaded via `[include].layers`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub loaded_layers: Vec<String>,
+    /// Additive scope files loaded via `[include].scopes`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub loaded_scopes: Vec<String>,
     /// Signal-only list of findings (empty when everything is healthy and in sync).
     pub findings: Vec<DoctorFinding>,
 }
 
 impl DoctorReport {
-    fn from_findings(findings: Vec<DoctorFinding>) -> Self {
+    fn from_findings(
+        findings: Vec<DoctorFinding>,
+        loaded_layers: Vec<String>,
+        loaded_scopes: Vec<String>,
+    ) -> Self {
         let mut errors = 0;
         let mut warnings = 0;
         let mut infos = 0;
@@ -73,6 +84,8 @@ impl DoctorReport {
             errors,
             warnings,
             infos,
+            loaded_layers,
+            loaded_scopes,
             findings,
         }
     }
@@ -98,8 +111,8 @@ pub fn run_doctor(
         });
     }
 
-    // 2. Config load & #:schema directive.
-    let (config, raw) = match Config::load(config_path) {
+    // 2. Config load (with layers and scopes) & #:schema directive.
+    let (config, raw) = match Config::load_with_includes(config_path, env) {
         Ok(pair) => pair,
         Err(err) => {
             findings.push(DoctorFinding {
@@ -108,9 +121,26 @@ pub fn run_doctor(
                 target: None,
                 message: format!("{err:#}"),
             });
-            return Ok(DoctorReport::from_findings(findings));
+            return Ok(DoctorReport::from_findings(
+                findings,
+                Vec::new(),
+                Vec::new(),
+            ));
         }
     };
+
+    let loaded_layers: Vec<String> = config
+        .provenance
+        .loaded_layers
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    let loaded_scopes: Vec<String> = config
+        .provenance
+        .loaded_scopes
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
 
     match check_schema_header(&raw, version) {
         SchemaHeaderStatus::Current => {}
@@ -142,7 +172,11 @@ pub fn run_doctor(
                 target: None,
                 message: format!("{err:#}"),
             });
-            return Ok(DoctorReport::from_findings(findings));
+            return Ok(DoctorReport::from_findings(
+                findings,
+                loaded_layers,
+                loaded_scopes,
+            ));
         }
     };
 
@@ -155,7 +189,11 @@ pub fn run_doctor(
                 target: None,
                 message: format!("{err:#}"),
             });
-            return Ok(DoctorReport::from_findings(findings));
+            return Ok(DoctorReport::from_findings(
+                findings,
+                loaded_layers,
+                loaded_scopes,
+            ));
         }
     };
 
@@ -398,22 +436,51 @@ pub fn run_doctor(
         }
     }
 
-    // 8. Bundles local state & drift checks (strictly offline/read-only).
-    let skills_root = config
-        .skills
-        .as_ref()
-        .map(|s| expand_home(&s.source, &env.home));
+    // 8. Bundles lockfile & local skill drift checks (strictly offline/read-only).
+    let locks = match LockfileSet::load_for_config(&config) {
+        Ok(l) => l,
+        Err(err) => {
+            findings.push(DoctorFinding {
+                severity: DoctorSeverity::Error,
+                area: "bundles".into(),
+                target: None,
+                message: format!("{err:#}"),
+            });
+            LockfileSet::default()
+        }
+    };
+    if let Err(err) = resolve_effective_mcp_servers(&config, &locks) {
+        findings.push(DoctorFinding {
+            severity: DoctorSeverity::Error,
+            area: "mcp".into(),
+            target: None,
+            message: format!("{err:#}"),
+        });
+    }
+
     for (name, bcfg) in &config.bundles {
-        let Some(rec) = state.bundles.get(name) else {
+        let scope_id = config.bundle_scope(name);
+        let skills_root = config
+            .skills_for_scope(scope_id)
+            .map(|s| expand_home(&s.source, &env.home));
+
+        let locked = locks.get_bundle(&config, name);
+        let rec = state.bundles.get(name);
+        if locked.is_none() && rec.is_none() {
             findings.push(DoctorFinding {
                 severity: DoctorSeverity::Info,
                 area: "bundles".into(),
                 target: Some(name.clone()),
-                message: "bundle declared but not unpacked yet; run `harsync bundle update`".into(),
+                message: "bundle declared but not locked/unpacked yet; run `harsync bundle update`"
+                    .into(),
             });
             continue;
-        };
-        if !rec.selection.is_empty() && rec.selection != selection_fingerprint(bcfg) {
+        }
+        let recorded_sel = locked
+            .map(|l| l.selection.as_str())
+            .or_else(|| rec.map(|r| r.selection.as_str()))
+            .unwrap_or("");
+        if !recorded_sel.is_empty() && recorded_sel != selection_fingerprint(bcfg) {
             findings.push(DoctorFinding {
                 severity: DoctorSeverity::Warning,
                 area: "bundles".into(),
@@ -423,56 +490,38 @@ pub fn run_doctor(
             });
         }
         if let Some(root) = &skills_root {
-            for (rel_path, recorded_hashes) in &rec.skills {
-                let dest = root.join(rel_path);
-                if !dest.exists() {
-                    findings.push(DoctorFinding {
-                        severity: DoctorSeverity::Warning,
-                        area: "bundles".into(),
-                        target: Some(name.clone()),
-                        message: format!(
-                            "unpacked skill '{rel_path}' missing from {}; run `harsync bundle update`",
-                            root.display()
-                        ),
-                    });
-                } else if let Ok(cur_hashes) = compute_dir_file_hashes(&dest)
-                    && &cur_hashes != recorded_hashes
-                {
-                    findings.push(DoctorFinding {
-                        severity: DoctorSeverity::Warning,
-                        area: "bundles".into(),
-                        target: Some(name.clone()),
-                        message: format!("unpacked skill '{rel_path}' has local modifications"),
-                    });
+            let expected_skills = locked.map(|l| &l.skills).or_else(|| rec.map(|r| &r.skills));
+            if let Some(skill_hashes) = expected_skills {
+                for (rel_path, recorded_hashes) in skill_hashes {
+                    let dest = root.join(rel_path);
+                    if !dest.exists() {
+                        findings.push(DoctorFinding {
+                            severity: DoctorSeverity::Warning,
+                            area: "bundles".into(),
+                            target: Some(name.clone()),
+                            message: format!(
+                                "unpacked skill '{rel_path}' missing from {}; run `harsync bundle update`",
+                                root.display()
+                            ),
+                        });
+                    } else if let Ok(cur_hashes) = compute_dir_file_hashes(&dest)
+                        && &cur_hashes != recorded_hashes
+                    {
+                        findings.push(DoctorFinding {
+                            severity: DoctorSeverity::Warning,
+                            area: "bundles".into(),
+                            target: Some(name.clone()),
+                            message: format!("unpacked skill '{rel_path}' has local modifications"),
+                        });
+                    }
                 }
-            }
-        }
-        for (mcp_name, recorded_hash) in &rec.mcps {
-            match config.mcp.as_ref().and_then(|m| m.servers.get(mcp_name)) {
-                None => {
-                    findings.push(DoctorFinding {
-                        severity: DoctorSeverity::Warning,
-                        area: "bundles".into(),
-                        target: Some(name.clone()),
-                        message: format!(
-                            "bundle MCP server '{mcp_name}' is missing from [mcp.servers]"
-                        ),
-                    });
-                }
-                Some(srv) if &hash_mcp_server(srv) != recorded_hash => {
-                    findings.push(DoctorFinding {
-                        severity: DoctorSeverity::Warning,
-                        area: "bundles".into(),
-                        target: Some(name.clone()),
-                        message: format!(
-                            "bundle MCP server '{mcp_name}' has local modifications in config.toml"
-                        ),
-                    });
-                }
-                Some(_) => {}
             }
         }
     }
 
-    Ok(DoctorReport::from_findings(findings))
+    Ok(DoctorReport::from_findings(
+        findings,
+        loaded_layers,
+        loaded_scopes,
+    ))
 }

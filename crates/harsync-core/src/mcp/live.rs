@@ -15,7 +15,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Semaphore;
 
 use crate::config::{Config, EnvValue, McpServerConfig};
-use crate::mcp::plan::{McpChangeKind, plan_mcp};
+use crate::lockfile::{LockfileSet, resolve_effective_mcp_servers};
+use crate::mcp::plan::{McpChangeKind, plan_mcp_with_servers};
 use crate::mcp::render::{canonical_value_hash, validate_server_for_client};
 use crate::paths::{Env, expand_home};
 use crate::resolve::{EnvNotice, Resolution};
@@ -145,27 +146,12 @@ pub fn check_mcp_static(
     env: &Env,
     names: &[String],
 ) -> anyhow::Result<McpCheckReport> {
-    let Some(mcp_cfg) = &config.mcp else {
-        if let Some(first) = names.first() {
-            return Err(anyhow::Error::new(
-                crate::Coded::new(
-                    crate::Code::ConfigInvalid,
-                    format!("unknown MCP server '{first}'"),
-                )
-                .with("server", first.as_str()),
-            ));
-        }
-        return Ok(McpCheckReport {
-            servers: Vec::new(),
-            ok: true,
-            pins_changed: false,
-            cache_changed: false,
-        });
-    };
+    let locks = LockfileSet::load_for_config(config)?;
+    let effective = resolve_effective_mcp_servers(config, &locks)?;
 
     let filter: BTreeSet<&str> = names.iter().map(String::as_str).collect();
     for requested in &filter {
-        if !mcp_cfg.servers.contains_key(*requested) {
+        if !effective.contains_key(*requested) {
             return Err(anyhow::Error::new(
                 crate::Coded::new(
                     crate::Code::ConfigInvalid,
@@ -176,9 +162,9 @@ pub fn check_mcp_static(
         }
     }
 
-    let sync_plan = plan_mcp(config, resolution, state, &[]).ok();
+    let sync_plan = plan_mcp_with_servers(config, &effective, resolution, state, &[]).ok();
     let mut servers = Vec::new();
-    for (name, server) in &mcp_cfg.servers {
+    for (name, eff) in &effective {
         if !filter.is_empty() && !filter.contains(name.as_str()) {
             continue;
         }
@@ -186,7 +172,8 @@ pub fn check_mcp_static(
         run_static_checks(
             config,
             name,
-            server,
+            &eff.scope_id,
+            &eff.server,
             resolution,
             sync_plan.as_ref(),
             env,
@@ -218,27 +205,12 @@ pub async fn check_mcp_servers(
     env: &Env,
     opts: &CheckOptions,
 ) -> anyhow::Result<McpCheckReport> {
-    let Some(mcp_cfg) = &config.mcp else {
-        if let Some(first) = opts.names.first() {
-            return Err(anyhow::Error::new(
-                crate::Coded::new(
-                    crate::Code::ConfigInvalid,
-                    format!("unknown MCP server '{first}'"),
-                )
-                .with("server", first.as_str()),
-            ));
-        }
-        return Ok(McpCheckReport {
-            servers: Vec::new(),
-            ok: true,
-            pins_changed: false,
-            cache_changed: false,
-        });
-    };
+    let locks = LockfileSet::load_for_config(config)?;
+    let effective = resolve_effective_mcp_servers(config, &locks)?;
 
     let filter: BTreeSet<&str> = opts.names.iter().map(String::as_str).collect();
     for requested in &filter {
-        if !mcp_cfg.servers.contains_key(*requested) {
+        if !effective.contains_key(*requested) {
             return Err(anyhow::Error::new(
                 crate::Coded::new(
                     crate::Code::ConfigInvalid,
@@ -248,12 +220,14 @@ pub async fn check_mcp_servers(
             ));
         }
     }
-    let sync_plan = plan_mcp(config, resolution, state, &[]).ok();
+
+    let mut pins_changed = state.reconcile_mcp_provenance(&effective);
+    let sync_plan = plan_mcp_with_servers(config, &effective, resolution, state, &[]).ok();
 
     let mut reports: BTreeMap<String, ServerCheckReport> = BTreeMap::new();
     let mut to_probe: Vec<(String, McpServerConfig)> = Vec::new();
 
-    for (name, server) in &mcp_cfg.servers {
+    for (name, eff) in &effective {
         if !filter.is_empty() && !filter.contains(name.as_str()) {
             continue;
         }
@@ -261,7 +235,8 @@ pub async fn check_mcp_servers(
         run_static_checks(
             config,
             name,
-            server,
+            &eff.scope_id,
+            &eff.server,
             resolution,
             sync_plan.as_ref(),
             env,
@@ -278,7 +253,7 @@ pub async fn check_mcp_servers(
                     message: "not probed live: fix the errors above first".into(),
                 });
             } else {
-                to_probe.push((name.clone(), server.clone()));
+                to_probe.push((name.clone(), eff.server.clone()));
             }
         }
 
@@ -293,7 +268,6 @@ pub async fn check_mcp_servers(
         );
     }
 
-    let mut pins_changed = false;
     let mut cache_changed = false;
 
     if opts.live && !to_probe.is_empty() {
@@ -532,9 +506,11 @@ fn evaluate_tool_pins(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_static_checks(
     config: &Config,
     name: &str,
+    scope_id: &str,
     server: &McpServerConfig,
     resolution: &Resolution,
     sync_plan: Option<&crate::mcp::plan::McpPlan>,
@@ -542,7 +518,8 @@ fn run_static_checks(
     findings: &mut Vec<CheckFinding>,
 ) {
     // 1. Check required env vars are set and non-empty.
-    for val in server.env.values().chain(server.headers.values()) {
+    let eff_env = server.effective_env();
+    for val in eff_env.values().chain(server.headers.values()) {
         if let EnvValue::FromEnv { from_env } = val
             && !is_process_env_set(from_env)
         {
@@ -587,9 +564,11 @@ fn run_static_checks(
     }
 
     // 3. Per-client rules & undeclared home redirects.
-    for raw_target in
-        config.effective_mcp_targets(server.targets.as_deref(), &server.exclude_targets)
-    {
+    for raw_target in config.effective_mcp_targets_in_scope(
+        scope_id,
+        server.targets.as_deref(),
+        &server.exclude_targets,
+    ) {
         if let Some(resolved) = resolution.get(&raw_target) {
             if let Err(err) = validate_server_for_client(&resolved.agent, name, server) {
                 findings.push(CheckFinding {
@@ -777,7 +756,8 @@ async fn probe_one_server(
 
 fn collect_secret_values(server: &McpServerConfig) -> Vec<String> {
     let mut values = Vec::new();
-    for val in server.env.values().chain(server.headers.values()) {
+    let eff_env = server.effective_env();
+    for val in eff_env.values().chain(server.headers.values()) {
         let resolved = match val {
             EnvValue::Literal(s) => Some(s.clone()),
             EnvValue::FromEnv { from_env } => std::env::var(from_env).ok(),
@@ -862,13 +842,13 @@ async fn probe_stdio(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    for (k, v) in &server.env {
+    for (k, v) in server.effective_env() {
         match v {
             EnvValue::Literal(s) => {
                 command.env(k, s);
             }
             EnvValue::FromEnv { from_env } => {
-                if let Ok(val) = std::env::var(from_env) {
+                if let Ok(val) = std::env::var(&from_env) {
                     command.env(k, val);
                 }
             }
@@ -1841,11 +1821,11 @@ mod tests {
             r#"
 [harnesses.claude]
 
-[mcp.servers.auth-srv]
+[mcp.auth-srv]
 transport = "streamable-http"
 url = "{}/auth"
 
-[mcp.servers.sse-srv]
+[mcp.sse-srv]
 transport = "streamable-http"
 url = "{}/sse"
 "#,
@@ -1923,11 +1903,11 @@ exit 1
             r#"
 [harnesses.claude]
 
-[mcp.servers.stdio-ok]
+[mcp.stdio-ok]
 command = "/bin/sh"
 args = ["-c", {ok_script:?}]
 
-[mcp.servers.stdio-fail]
+[mcp.stdio-fail]
 command = "/bin/sh"
 args = ["-c", {fail_script:?}]
 env = {{ DEMO_VALUE = "super-secret-token-value" }}
@@ -2047,7 +2027,7 @@ env = {{ DEMO_VALUE = "super-secret-token-value" }}
             r#"
 [harnesses.claude]
 
-[mcp.servers.modern-srv]
+[mcp.modern-srv]
 transport = "streamable-http"
 url = "{}/modern"
 "#,

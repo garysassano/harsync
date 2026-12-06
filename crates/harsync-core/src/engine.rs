@@ -8,12 +8,13 @@ use std::path::PathBuf;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::config::{Config, EnvValue, McpTransport, schema_directive};
+use crate::config::{Config, EnvValue, McpServerConfig, McpTransport, schema_directive};
 use crate::harnesses;
 use crate::instructions::{
     InstructionAction, InstructionsApplyReport, InstructionsPlan, apply_instructions,
     plan_instructions,
 };
+use crate::lockfile::{LockfileSet, resolve_effective_mcp_servers};
 use crate::mcp::apply::{McpApplyReport, apply_mcp};
 use crate::mcp::plan::{
     McpChangeKind, McpEntryPlan, McpPlan, ParkedNotice, ResolutionSpec, plan_mcp,
@@ -274,7 +275,12 @@ pub fn run_sync(
     };
 
     let mcp_report = match &plan.mcp {
-        Some(mcp_plan) => Some(apply_mcp(mcp_plan, store, &lock, &mut state)?),
+        Some(mcp_plan) => {
+            let locks = LockfileSet::load_for_config(config)?;
+            let effective = resolve_effective_mcp_servers(config, &locks)?;
+            state.reconcile_mcp_provenance(&effective);
+            Some(apply_mcp(mcp_plan, store, &lock, &mut state)?)
+        }
         None => None,
     };
 
@@ -390,6 +396,8 @@ pub struct HarnessStatusRow {
 pub struct McpServerStatusRow {
     /// Server name.
     pub name: String,
+    /// Provenance (`"user"` or `"bundle:<name>"`).
+    pub provenance: String,
     /// Transport (`stdio` or `streamable-http`).
     pub transport: String,
     /// Effective harness targets.
@@ -575,42 +583,54 @@ pub fn build_status(
         });
     }
 
+    let locks = LockfileSet::load_for_config(config)?;
+    let effective_mcps = resolve_effective_mcp_servers(config, &locks)?;
     let mut mcp_servers = Vec::new();
-    if let Some(mcp_cfg) = &config.mcp {
-        for (name, server) in &mcp_cfg.servers {
-            let transport = match server.transport {
-                Some(McpTransport::StreamableHttp) => "streamable-http",
-                Some(McpTransport::Stdio) => "stdio",
-                None => {
-                    if server.url.is_some() {
-                        "streamable-http"
-                    } else {
-                        "stdio"
-                    }
+    for (name, eff) in &effective_mcps {
+        let server = &eff.server;
+        let transport = match server.transport {
+            Some(McpTransport::StreamableHttp) => "streamable-http",
+            Some(McpTransport::Stdio) => "stdio",
+            None => {
+                if server.url.is_some() {
+                    "streamable-http"
+                } else {
+                    "stdio"
                 }
-            };
-            let targets =
-                config.effective_mcp_targets(server.targets.as_deref(), &server.exclude_targets);
-            let cached = cache.tool_costs.get(name);
-            mcp_servers.push(McpServerStatusRow {
-                name: name.clone(),
-                transport: transport.to_string(),
-                targets,
-                cached_tools: cached.map(|c| c.tools),
-                cached_tokens: cached.map(|c| c.tokens),
-            });
-        }
+            }
+        };
+        let targets = config.effective_mcp_targets_in_scope(
+            &eff.scope_id,
+            server.targets.as_deref(),
+            &server.exclude_targets,
+        );
+        let cached = cache.tool_costs.get(name);
+        mcp_servers.push(McpServerStatusRow {
+            name: name.clone(),
+            provenance: eff.provenance.clone(),
+            transport: transport.to_string(),
+            targets,
+            cached_tools: cached.map(|c| c.tools),
+            cached_tokens: cached.map(|c| c.tokens),
+        });
     }
 
     let mut bundles = Vec::new();
     for (name, bcfg) in &config.bundles {
+        let locked = locks.get_bundle(config, name);
         let rec = state.bundles.get(name);
+        let commit = locked
+            .map(|l| l.commit.clone())
+            .or_else(|| rec.map(|r| r.commit.clone()))
+            .filter(|c| !c.is_empty());
+        let skills = locked.map_or_else(|| rec.map_or(0, |r| r.skills.len()), |l| l.skills.len());
+        let mcps = locked.map_or_else(|| rec.map_or(0, |r| r.mcps.len()), |l| l.mcp.len());
         bundles.push(BundleStatusRow {
             name: name.clone(),
             source: bcfg.source.clone(),
-            commit: rec.map(|r| r.commit.clone()).filter(|c| !c.is_empty()),
-            skills: rec.map_or(0, |r| r.skills.len()),
-            mcps: rec.map_or(0, |r| r.mcps.len()),
+            commit,
+            skills,
+            mcps,
         });
     }
 
@@ -644,19 +664,12 @@ fn format_count_status(synced: usize, pending: usize, conflicts: usize) -> Strin
 /// Environment references are rendered as `${VAR}` and never expanded to live
 /// secret values; plaintext secrets in sensitive keys are rejected.
 pub fn export_portable_mcp_json(config: &Config, only_names: &[String]) -> anyhow::Result<Value> {
+    let locks = LockfileSet::load_for_config(config)?;
+    let effective = resolve_effective_mcp_servers(config, &locks)?;
     let mut servers_map = Map::new();
-    let Some(mcp_cfg) = &config.mcp else {
-        if let Some(first) = only_names.first() {
-            return Err(anyhow::Error::new(
-                Coded::new(Code::ConfigInvalid, format!("unknown MCP server '{first}'"))
-                    .with("server", first.as_str()),
-            ));
-        }
-        return Ok(serde_json::json!({ "mcpServers": servers_map }));
-    };
 
     for requested in only_names {
-        if !mcp_cfg.servers.contains_key(requested) {
+        if !effective.contains_key(requested) {
             return Err(anyhow::Error::new(
                 Coded::new(
                     Code::ConfigInvalid,
@@ -667,10 +680,11 @@ pub fn export_portable_mcp_json(config: &Config, only_names: &[String]) -> anyho
         }
     }
 
-    for (name, server) in &mcp_cfg.servers {
+    for (name, eff) in &effective {
         if !only_names.is_empty() && !only_names.contains(name) {
             continue;
         }
+        let server = &eff.server;
         // Reject plaintext secrets in sensitive env/header keys.
         validate_server_for_client("claude", name, server)?;
 
@@ -683,9 +697,10 @@ pub fn export_portable_mcp_json(config: &Config, only_names: &[String]) -> anyho
                     Value::Array(server.args.iter().cloned().map(Value::String).collect()),
                 );
             }
-            if !server.env.is_empty() {
+            let eff_env = server.effective_env();
+            if !eff_env.is_empty() {
                 let mut env_obj = Map::new();
-                for (k, v) in &server.env {
+                for (k, v) in &eff_env {
                     let rendered = match v {
                         EnvValue::Literal(s) => s.clone(),
                         EnvValue::FromEnv { from_env } => format!("${{{from_env}}}"),
@@ -719,6 +734,123 @@ pub fn export_portable_mcp_json(config: &Config, only_names: &[String]) -> anyho
     }
 
     Ok(serde_json::json!({ "mcpServers": servers_map }))
+}
+
+/// Converts a standard portable `mcp.json` (`{"mcpServers": {...}}`) document
+/// into copy-pasteable `harsync` `[mcp.<name>]` TOML.
+///
+/// `${VAR}` references in `env` become `pass_env` when the variable name matches
+/// the key, or `{ from_env = "VAR" }` when renamed; `Authorization: Bearer ${VAR}`
+/// becomes `bearer_token_env`.
+pub fn import_portable_mcp_json(raw: &str) -> anyhow::Result<String> {
+    let val: Value = jsonc_parser::parse_to_serde_value::<Value>(raw, &Default::default())
+        .map_err(|e| {
+            Coded::new(
+                Code::ConfigInvalid,
+                format!("invalid JSON/JSONC in mcp.json: {e}"),
+            )
+        })?;
+
+    let servers_obj = val
+        .get("mcpServers")
+        .or_else(|| val.get("mcp").and_then(|m| m.get("servers")))
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            Coded::new(
+                Code::ConfigInvalid,
+                "expected top-level \"mcpServers\" object in mcp.json",
+            )
+        })?;
+
+    let mut parsed_servers: BTreeMap<String, McpServerConfig> = BTreeMap::new();
+    for (name, entry) in servers_obj {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let mut srv = McpServerConfig::default();
+        if let Some(cmd) = obj.get("command").and_then(Value::as_str) {
+            srv.command = Some(cmd.to_string());
+            if let Some(args) = obj.get("args").and_then(Value::as_array) {
+                srv.args = args
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+            }
+            if let Some(env_map) = obj.get("env").and_then(Value::as_object) {
+                for (k, v) in env_map {
+                    let Some(s) = v.as_str() else { continue };
+                    if let Some(var) = extract_env_ref_name(s) {
+                        if var == k {
+                            srv.pass_env.push(var.to_string());
+                        } else {
+                            srv.env.insert(
+                                k.clone(),
+                                EnvValue::FromEnv {
+                                    from_env: var.to_string(),
+                                },
+                            );
+                        }
+                    } else {
+                        srv.env.insert(k.clone(), EnvValue::Literal(s.to_string()));
+                    }
+                }
+                srv.pass_env.sort();
+            }
+        } else if let Some(url) = obj
+            .get("url")
+            .or_else(|| obj.get("serverUrl"))
+            .and_then(Value::as_str)
+        {
+            srv.url = Some(url.to_string());
+            if let Some(headers) = obj.get("headers").and_then(Value::as_object) {
+                for (k, v) in headers {
+                    let Some(s) = v.as_str() else { continue };
+                    if k.eq_ignore_ascii_case("authorization")
+                        && let Some(rest) = s.strip_prefix("Bearer ")
+                        && let Some(var) = extract_env_ref_name(rest)
+                    {
+                        srv.bearer_token_env = Some(var.to_string());
+                        continue;
+                    }
+                    if let Some(var) = extract_env_ref_name(s) {
+                        srv.headers.insert(
+                            k.clone(),
+                            EnvValue::FromEnv {
+                                from_env: var.to_string(),
+                            },
+                        );
+                    } else {
+                        srv.headers
+                            .insert(k.clone(), EnvValue::Literal(s.to_string()));
+                    }
+                }
+            }
+        }
+        parsed_servers.insert(name.clone(), srv);
+    }
+
+    #[derive(Serialize)]
+    struct Wrapper {
+        mcp: BTreeMap<String, McpServerConfig>,
+    }
+    let rendered = toml::to_string_pretty(&Wrapper {
+        mcp: parsed_servers,
+    })
+    .map_err(|e| Coded::wrap(Code::Other, "serializing imported MCP TOML", e.into()))?;
+    Ok(rendered)
+}
+
+fn extract_env_ref_name(raw: &str) -> Option<&str> {
+    let inner = raw
+        .strip_prefix("${")
+        .and_then(|s| s.strip_suffix('}'))
+        .or_else(|| raw.strip_prefix("{env:").and_then(|s| s.strip_suffix('}')))?;
+    if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        Some(inner)
+    } else {
+        None
+    }
 }
 
 /// Starter configuration generated by `harsync init`.
@@ -780,26 +912,26 @@ pub fn render_starter_config(env: &Env, version: &str) -> StarterConfig {
         out.push_str("# source = \"~/.agents/AGENTS.md\"\n\n");
     }
 
+    out.push_str("[harnesses]\n");
     if detected.is_empty() {
         out.push_str("# Enable the harnesses you use:\n");
-        out.push_str("[harnesses.claude]\n");
-        out.push_str("[harnesses.codex]\n");
+        out.push_str("claude = true\n");
+        out.push_str("codex = true\n");
     } else {
         for name in &detected {
-            out.push_str(&format!("[harnesses.{name}]\n"));
+            out.push_str(&format!("{name} = true\n"));
         }
     }
 
     out.push_str(
         "\n# Extra profile example (for mise/direnv per-directory CLAUDE_CONFIG_DIR):\n\
-         # [harnesses.claude-work]\n\
-         # agent = \"claude\"\n\
-         # config_dir = \"~/.claude-work\"\n\
+         # claude-work = { agent = \"claude\", config_dir = \"~/.claude-work\", skills = false, instructions = false }\n\
          \n\
-         # MCP server example (targets all MCP-enabled harnesses by default):\n\
-         # [mcp.servers.docs]\n\
+         # MCP server example (targets all MCP-enabled harnesses in this scope by default):\n\
+         # [mcp.docs]\n\
          # command = \"npx\"\n\
-         # args = [\"-y\", \"@example/docs-mcp@1.0.0\"]\n",
+         # args = [\"-y\", \"@example/docs-mcp@1.0.0\"]\n\
+         # pass_env = [\"DOCS_API_KEY\"]\n",
     );
 
     StarterConfig {
@@ -819,15 +951,16 @@ mod tests {
     fn export_portable_mcp_json_uses_env_refs_and_rejects_plaintext_secrets() {
         let cfg = Config::parse(
             r#"
-[harnesses.claude]
+[harnesses]
+claude = true
 
-[mcp.servers.docs]
+[mcp.docs]
 command = "npx"
 args = ["-y", "@example/docs-mcp@1.0.0"]
-env = { LOG_LEVEL = "info", API_KEY = { from_env = "DOCS_API_KEY" } }
+pass_env = ["DOCS_API_KEY"]
+env = { LOG_LEVEL = "info" }
 
-[mcp.servers.remote]
-transport = "streamable-http"
+[mcp.remote]
 url = "https://mcp.example.com/v1"
 bearer_token_env = "REMOTE_TOKEN"
 "#,
@@ -837,7 +970,7 @@ bearer_token_env = "REMOTE_TOKEN"
         let exported = export_portable_mcp_json(&cfg, &[]).unwrap();
         assert_eq!(exported["mcpServers"]["docs"]["command"], "npx");
         assert_eq!(
-            exported["mcpServers"]["docs"]["env"]["API_KEY"],
+            exported["mcpServers"]["docs"]["env"]["DOCS_API_KEY"],
             "${DOCS_API_KEY}"
         );
         assert_eq!(
@@ -848,6 +981,13 @@ bearer_token_env = "REMOTE_TOKEN"
         let filtered = export_portable_mcp_json(&cfg, &["docs".into()]).unwrap();
         assert!(filtered["mcpServers"]["docs"].is_object());
         assert!(filtered["mcpServers"].get("remote").is_none());
+
+        // Round-trip via import_portable_mcp_json produces valid v0.2 TOML with pass_env!
+        let imported_toml =
+            import_portable_mcp_json(&serde_json::to_string(&exported).unwrap()).unwrap();
+        assert!(imported_toml.contains("[mcp.docs]"));
+        assert!(imported_toml.contains("pass_env = [\"DOCS_API_KEY\"]"));
+        assert!(imported_toml.contains("bearer_token_env = \"REMOTE_TOKEN\""));
     }
 
     #[test]

@@ -40,13 +40,13 @@ harsync mcp backups restore <ID>
 
 ## Health checks and live MCP verification
 
-Run strictly read-only diagnostics across config, environment redirects, skills, instructions, MCP servers, and bundles:
+Run strictly read-only diagnostics across config, loaded layers and scopes, environment redirects, skills, instructions, MCP servers, and bundles:
 
 ```sh
 harsync doctor
 ```
 
-Run static MCP checks offline or probe live servers over MCP `2026-07-28` (`server/discover`) with automatic `2025-11-25` (`initialize`) fallback:
+Run static MCP checks offline or probe live servers over MCP `2026-07-28` (`server/discover` with full `io.modelcontextprotocol/*` `_meta` envelope) with automatic `2025-11-25` (`initialize`) fallback:
 
 ```sh
 harsync mcp check
@@ -54,15 +54,21 @@ harsync mcp check --live
 harsync mcp check --live --accept-tools docs
 ```
 
-Live checks pin canonical SHA-256 hashes of every tool definition in `~/.local/state/harsync/state.json` to flag unexpected tool description or schema changes, and cache approximate definition token costs in `~/.local/state/harsync/cache.json` so `harsync status` can display each server's context budget.
+Live checks pin canonical SHA-256 hashes of every tool definition in `~/.local/state/harsync/state.json` to flag unexpected tool description or schema changes (resetting pins automatically if a server's provenance changes between user and bundle), and cache approximate definition token costs in `~/.local/state/harsync/cache.json` so `harsync status` can display each server's context budget.
 
-## Exporting portable MCP config
+## Exporting and importing portable `mcp.json`
 
-Export your configured MCP servers as standard `mcp.json` (`{"mcpServers": {...}}`) with `${VAR}` environment references for tools such as `openai/mcpfs` or external runners:
+Export your effective MCP servers (both user-declared and locked bundle servers) as standard `mcp.json` (`{"mcpServers": {...}}`) with `${VAR}` references for tools such as `openai/mcpfs` or external runners:
 
 ```sh
 harsync mcp export
 harsync mcp export docs > mcp.json
+```
+
+Convert an existing `mcp.json` file (or stdin via `-`) into copy-pasteable `[mcp.<name>]` TOML with `pass_env` and `bearer_token_env`:
+
+```sh
+harsync mcp import mcp.json
 ```
 
 ## Working with Agent Plugins bundles
@@ -73,7 +79,7 @@ Inspect a repository or local directory before declaring it in `config.toml`:
 harsync bundle discover owner/repo
 harsync bundle check
 harsync bundle update
-harsync bundle remove team-tools
+harsync bundle remove team-pack
 ```
 
-After `harsync bundle update` unpacks new skills or updates `[mcp.servers]` in `config.toml`, run `harsync sync` to fan the changes out to your harnesses.
+`harsync bundle update` unpacks selected skills and writes resolved bundle metadata and MCP definitions to the sibling `harsync.lock` without rewriting `config.toml`. Run `harsync sync` afterwards to fan changes out to your harnesses.

@@ -60,6 +60,8 @@ pub struct ResolvedTarget {
     pub agent: String,
     /// Whether this target is an extra profile with its own `config_dir`.
     pub is_profile: bool,
+    /// Owning scope ID (`"root"` or scope file path string).
+    pub scope_id: String,
     /// Resolved configuration root directory, if applicable.
     pub config_dir: Option<PathBuf>,
     /// Resolved skills destination directory.
@@ -116,21 +118,20 @@ impl Resolution {
     }
 }
 
-/// Resolves all declared `[harnesses.<name>]` entries against `env`.
+/// Resolves all declared `[harnesses]` entries against `env`.
 pub fn resolve_targets(config: &Config, env: &Env) -> anyhow::Result<Resolution> {
-    let skills_source = config
-        .skills
-        .as_ref()
-        .map(|s| expand_home(&s.source, &env.home));
-
     // 1. Resolve extra profiles first so plain harnesses detect shell env-var shadowing.
     let mut targets = BTreeMap::new();
     let mut profiles_by_agent: BTreeMap<&'static str, Vec<(String, PathBuf)>> = BTreeMap::new();
 
-    for (name, hcfg) in &config.harnesses {
+    for (name, hcfg) in config.enabled_harnesses() {
         if !hcfg.is_profile() {
             continue;
         }
+        let scope_id = config.harness_scope(name);
+        let skills_source = config
+            .skills_for_scope(scope_id)
+            .map(|s| expand_home(&s.source, &env.home));
         let agent_raw = hcfg.agent.as_deref().unwrap_or("");
         let spec = harnesses::find(agent_raw).ok_or_else(|| {
             Coded::new(
@@ -153,7 +154,7 @@ pub fn resolve_targets(config: &Config, env: &Env) -> anyhow::Result<Resolution>
             return Err(anyhow::Error::new(Coded::new(
                 Code::ConfigInvalid,
                 format!(
-                    "harnesses.{name}.config_dir: matches the default {} directory ({}); declare [harnesses.{}] directly",
+                    "harnesses.{name}.config_dir: matches the default {} directory ({}); declare [harnesses] {} = true directly",
                     spec.name,
                     fold_home(&default_root_abs, &env.home),
                     spec.name
@@ -178,25 +179,30 @@ pub fn resolve_targets(config: &Config, env: &Env) -> anyhow::Result<Resolution>
 
         let resolved = resolve_profile_target(
             name,
+            scope_id,
             spec,
             &profile_dir,
-            hcfg,
+            &hcfg,
             skills_source.as_deref(),
             env,
         )?;
         profiles_by_agent
             .entry(spec.name)
             .or_default()
-            .push((name.clone(), profile_dir));
-        targets.insert(name.clone(), resolved);
+            .push((name.to_string(), profile_dir));
+        targets.insert(name.to_string(), resolved);
     }
 
     // 2. Resolve declared plain built-in harnesses, guarding against profile-shell shadowing.
     let mut notices = Vec::new();
-    for (name, hcfg) in &config.harnesses {
+    for (name, hcfg) in config.enabled_harnesses() {
         if hcfg.is_profile() {
             continue;
         }
+        let scope_id = config.harness_scope(name);
+        let skills_source = config
+            .skills_for_scope(scope_id)
+            .map(|s| expand_home(&s.source, &env.home));
         let spec = harnesses::find(name).ok_or_else(|| {
             Coded::new(
                 Code::HarnessNotFound,
@@ -210,13 +216,14 @@ pub fn resolve_targets(config: &Config, env: &Env) -> anyhow::Result<Resolution>
         }
         let resolved = resolve_plain_target(
             name,
+            scope_id,
             spec,
             override_dir.as_deref(),
-            hcfg,
+            &hcfg,
             skills_source.as_deref(),
             env,
         )?;
-        targets.insert(name.clone(), resolved);
+        targets.insert(name.to_string(), resolved);
     }
 
     // 3. Enforce Pi vs OMP overlap guard when both are declared and active.
@@ -294,6 +301,7 @@ fn default_mcp_or_root(spec: &HarnessSpec, env: &Env) -> PathBuf {
 
 fn resolve_plain_target(
     declared_name: &str,
+    scope_id: &str,
     spec: &HarnessSpec,
     override_dir: Option<&Path>,
     hcfg: &HarnessConfig,
@@ -335,6 +343,7 @@ fn resolve_plain_target(
         name: declared_name.to_string(),
         agent: spec.name.to_string(),
         is_profile: false,
+        scope_id: scope_id.to_string(),
         config_dir: effective_root,
         skills_dir,
         skills_enabled,
@@ -350,6 +359,7 @@ fn resolve_plain_target(
 
 fn resolve_profile_target(
     profile_name: &str,
+    scope_id: &str,
     spec: &HarnessSpec,
     profile_dir: &Path,
     hcfg: &HarnessConfig,
@@ -383,6 +393,7 @@ fn resolve_profile_target(
         name: profile_name.to_string(),
         agent: spec.name.to_string(),
         is_profile: true,
+        scope_id: scope_id.to_string(),
         config_dir: Some(profile_dir.to_path_buf()),
         skills_dir,
         skills_enabled,

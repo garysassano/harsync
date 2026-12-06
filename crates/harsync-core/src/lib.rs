@@ -12,6 +12,7 @@ pub mod doctor;
 pub mod engine;
 pub mod harnesses;
 pub mod instructions;
+pub mod lockfile;
 pub mod mcp;
 pub mod paths;
 pub mod resolve;

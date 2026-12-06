@@ -1,11 +1,102 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Config",
+  "description": "Top-level `harsync` desired-state configuration.",
+  "type": "object",
+  "properties": {
+    "bundles": {
+      "description": "Agent Plugins bundles (`[bundles.<name>]`).",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/definitions/BundleConfig"
+      }
+    },
+    "harnesses": {
+      "description": "Harnesses managed on this machine (`name = true`, `name = false`, or table).",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/definitions/HarnessEntry"
+      }
+    },
+    "include": {
+      "description": "Optional per-machine layers and additive per-tree scopes (root config only).",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/IncludeConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "instructions": {
+      "description": "Single-file global instructions settings (for example `AGENTS.md`).",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/InstructionsConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "mcp": {
+      "description": "Portable MCP server declarations (`[mcp.<name>]`).",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/definitions/McpServerConfig"
+      }
+    },
+    "settings": {
+      "description": "Optional global defaults (root config only).",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/SettingsConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "skills": {
+      "description": "Skill fan-out source settings.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/SkillsConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
   "additionalProperties": false,
   "definitions": {
     "BundleConfig": {
-      "additionalProperties": false,
-      "description": "Agent Plugins bundle declaration.",
+      "description": "Agent Plugins bundle declaration (`[bundles.<name>]`).",
+      "type": "object",
       "properties": {
+        "exclude_mcp": {
+          "description": "MCP server names to exclude (valid only when `mcp = [\"*\"]`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "exclude_skills": {
+          "description": "Skill names to exclude (valid only when `skills = [\"*\"]`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "exclude_targets": {
+          "description": "Optional target exclusion list applied to MCP servers supplied by this bundle.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "into": {
           "description": "Optional subdirectory inside `[skills].source` to unpack bundle skills into.",
           "type": [
@@ -14,15 +105,18 @@
           ]
         },
         "mcp": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/BundleMcpSelectionConfig"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "MCP server selection and optional target routing inside this bundle."
+          "description": "MCP server names to enable (`[\"*\"]` selects all current and future upstream servers).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "overrides": {
+          "description": "Per-server routing and secret/env overrides for MCP servers supplied by this bundle.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/BundleMcpOverride"
+          }
         },
         "plugin": {
           "description": "Plugin name inside the source repository (defaults to the bundle table name).",
@@ -31,75 +125,98 @@
             "null"
           ]
         },
+        "rev": {
+          "description": "Optional Git ref (branch, tag, or commit SHA) requested for this bundle.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "skills": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/SelectionConfig"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Skill selection inside this bundle."
+          "description": "Skill names to unpack (`[\"*\"]` selects all current and future upstream skills).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "source": {
           "description": "Git repository URL, `owner/repo` shorthand, or local directory path.",
           "type": "string"
-        }
-      },
-      "required": [
-        "source"
-      ],
-      "type": "object"
-    },
-    "BundleMcpSelectionConfig": {
-      "additionalProperties": false,
-      "description": "Bundle MCP selection and optional target narrowing.",
-      "properties": {
-        "exclude": {
-          "description": "Denylist of MCP server names (`[]` selects all current and future upstream servers).",
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "exclude_targets": {
-          "description": "Optional target exclusion list assigned to unpacked MCP servers.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "include": {
-          "description": "Explicit allowlist of MCP server names to unpack.",
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
         },
         "targets": {
-          "description": "Optional target allowlist assigned to unpacked MCP servers (omit for all MCP-enabled harnesses).",
-          "items": {
-            "type": "string"
-          },
+          "description": "Optional target allowlist applied to MCP servers supplied by this bundle.",
           "type": [
             "array",
             "null"
-          ]
+          ],
+          "items": {
+            "type": "string"
+          }
         }
       },
-      "type": "object"
+      "additionalProperties": false,
+      "required": [
+        "source"
+      ]
+    },
+    "BundleMcpOverride": {
+      "description": "Restricted per-server override under `[bundles.<bundle>.overrides.<server>]`.",
+      "type": "object",
+      "properties": {
+        "bearer_token_env": {
+          "description": "Override bearer token environment variable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env": {
+          "description": "Additional or overridden `env` entries.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/EnvValue"
+          }
+        },
+        "exclude_targets": {
+          "description": "Override target exclusion list for this bundled server.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "headers": {
+          "description": "Additional or overridden HTTP headers.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/EnvValue"
+          }
+        },
+        "pass_env": {
+          "description": "Additional same-name environment variables to pass through.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "targets": {
+          "description": "Override target allowlist for this bundled server.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
     },
     "EnvValue": {
+      "description": "Either a non-secret literal string or an environment variable reference.",
       "anyOf": [
         {
           "description": "Reference to an environment variable (`{ from_env = \"VAR_NAME\" }`).",
+          "type": "object",
           "properties": {
             "from_env": {
               "description": "Environment variable name whose value is supplied at runtime.",
@@ -108,19 +225,17 @@
           },
           "required": [
             "from_env"
-          ],
-          "type": "object"
+          ]
         },
         {
           "description": "Non-secret literal string value.",
           "type": "string"
         }
-      ],
-      "description": "Either a non-secret literal string or an environment variable reference."
+      ]
     },
     "HarnessConfig": {
-      "additionalProperties": false,
       "description": "Declaration of one harness or extra profile under `[harnesses.<name>]`.",
+      "type": "object",
       "properties": {
         "agent": {
           "description": "Built-in harness type for an extra profile (for example `agent = \"claude\"`).\nOmit when `<name>` itself is a built-in harness name or alias.",
@@ -137,14 +252,14 @@
           ]
         },
         "instructions": {
-          "default": true,
           "description": "Whether global instructions syncing is enabled for this harness (defaults to `true`).",
-          "type": "boolean"
+          "type": "boolean",
+          "default": true
         },
         "mcp": {
-          "default": true,
           "description": "Whether MCP syncing is enabled for this harness (defaults to `true`).",
-          "type": "boolean"
+          "type": "boolean",
+          "default": true
         },
         "skills": {
           "description": "Skill linking override: omit for automatic detection (links only when\nthe harness does not already scan `[skills].source` natively), `true` to\nalways link, or `false` to disable skill syncing for this harness.",
@@ -154,47 +269,64 @@
           ]
         }
       },
-      "type": "object"
+      "additionalProperties": false
+    },
+    "HarnessEntry": {
+      "description": "Enable with `true`, disable/remove in a layer with `false`, or configure options in a table.",
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/definitions/HarnessConfig"
+        }
+      ]
+    },
+    "IncludeConfig": {
+      "description": "Composable file inclusion directives (allowed in the root config only).",
+      "type": "object",
+      "properties": {
+        "layers": {
+          "description": "Per-machine override files (missing files are ignored; entries replace root entries).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "scopes": {
+          "description": "Additive per-tree scope files or `*` globs (collisions are errors; untargeted resources stay within their scope).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
     },
     "InstructionsConfig": {
-      "additionalProperties": false,
       "description": "Single-file global instructions settings.",
+      "type": "object",
       "properties": {
         "source": {
           "description": "Source instruction file (for example `~/.agents/AGENTS.md`).",
           "type": "string"
         }
       },
+      "additionalProperties": false,
       "required": [
         "source"
-      ],
-      "type": "object"
-    },
-    "McpConfig": {
-      "additionalProperties": false,
-      "description": "MCP configuration section.",
-      "properties": {
-        "servers": {
-          "additionalProperties": {
-            "$ref": "#/definitions/McpServerConfig"
-          },
-          "default": {},
-          "description": "Named MCP servers managed by `harsync`.",
-          "type": "object"
-        }
-      },
-      "type": "object"
+      ]
     },
     "McpServerConfig": {
-      "additionalProperties": false,
       "description": "Portable MCP server declaration rendered into each target harness's native format.",
+      "type": "object",
       "properties": {
         "args": {
           "description": "Command-line arguments for `stdio` servers.",
+          "type": "array",
           "items": {
             "type": "string"
-          },
-          "type": "array"
+          }
         },
         "bearer_token_env": {
           "description": "Environment variable holding a bearer token for `streamable-http` servers.",
@@ -211,45 +343,53 @@
           ]
         },
         "env": {
+          "description": "Explicit environment variables (literals or `{ from_env = \"SOURCE_VAR\" }` renames).",
+          "type": "object",
           "additionalProperties": {
             "$ref": "#/definitions/EnvValue"
-          },
-          "description": "Environment variables passed to `stdio` servers.",
-          "type": "object"
+          }
         },
         "exclude_targets": {
           "description": "Optional list of declared harnesses to exclude from this server (mutually exclusive with `targets`).",
+          "type": "array",
           "items": {
             "type": "string"
-          },
-          "type": "array"
+          }
         },
         "headers": {
+          "description": "HTTP headers sent to `streamable-http` servers.",
+          "type": "object",
           "additionalProperties": {
             "$ref": "#/definitions/EnvValue"
-          },
-          "description": "HTTP headers sent to `streamable-http` servers.",
-          "type": "object"
+          }
         },
         "options": {
-          "additionalProperties": {
-            "additionalProperties": true,
-            "type": "object"
-          },
           "description": "Extra per-harness non-portable fields (for example `options.opencode = { protocol = \"legacy\" }`).",
-          "type": "object"
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": true
+          }
         },
-        "targets": {
-          "description": "Optional allowlist of declared harnesses to sync this server to.\nOmit to sync to every declared harness with `mcp = true`.",
+        "pass_env": {
+          "description": "Environment variable names passed through unchanged (`VAR = { from_env = \"VAR\" }`).",
+          "type": "array",
           "items": {
             "type": "string"
-          },
+          }
+        },
+        "targets": {
+          "description": "Optional allowlist of declared harnesses to sync this server to.\nOmit to sync to every MCP-enabled harness in the declaring scope.",
           "type": [
             "array",
             "null"
-          ]
+          ],
+          "items": {
+            "type": "string"
+          }
         },
         "transport": {
+          "description": "Server transport (`stdio` or `streamable-http`). Inferred from `command`/`url` when omitted.",
           "anyOf": [
             {
               "$ref": "#/definitions/McpTransport"
@@ -257,8 +397,7 @@
             {
               "type": "null"
             }
-          ],
-          "description": "Server transport (`stdio` or `streamable-http`)."
+          ]
         },
         "url": {
           "description": "Endpoint URL for `streamable-http` servers.",
@@ -268,120 +407,57 @@
           ]
         }
       },
-      "type": "object"
+      "additionalProperties": false
     },
     "McpTransport": {
       "description": "MCP server transport kind.",
       "oneOf": [
         {
-          "const": "stdio",
           "description": "Local command spawned over stdio.",
-          "type": "string"
+          "type": "string",
+          "const": "stdio"
         },
         {
-          "const": "streamable-http",
           "description": "Remote Streamable HTTP endpoint.",
-          "type": "string"
+          "type": "string",
+          "const": "streamable-http"
         }
       ]
     },
-    "SelectionConfig": {
-      "additionalProperties": false,
-      "description": "Include/exclude item selection (mutually exclusive).",
+    "SettingsConfig": {
+      "description": "Global `harsync` defaults (allowed in the root config only).",
+      "type": "object",
       "properties": {
-        "exclude": {
-          "description": "Denylist of item names (`[]` selects all current and future upstream items).",
-          "items": {
-            "type": "string"
-          },
+        "live_timeout_secs": {
+          "description": "Default per-server timeout in seconds for `harsync mcp check --live`.",
           "type": [
-            "array",
+            "integer",
             "null"
-          ]
-        },
-        "include": {
-          "description": "Explicit allowlist of item names to unpack.",
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
+          ],
+          "format": "uint64",
+          "minimum": 0
         }
       },
-      "type": "object"
+      "additionalProperties": false
     },
     "SkillsConfig": {
-      "additionalProperties": false,
       "description": "Skills fan-out settings.",
+      "type": "object",
       "properties": {
         "follow_source_links": {
-          "default": false,
           "description": "Follow first-level symlinks inside `source` when discovering skills.",
-          "type": "boolean"
+          "type": "boolean",
+          "default": false
         },
         "source": {
           "description": "Source directory containing skill folders (`<name>/SKILL.md`).",
           "type": "string"
         }
       },
+      "additionalProperties": false,
       "required": [
         "source"
-      ],
-      "type": "object"
+      ]
     }
-  },
-  "description": "Top-level `harsync` desired-state configuration.",
-  "properties": {
-    "bundles": {
-      "additionalProperties": {
-        "$ref": "#/definitions/BundleConfig"
-      },
-      "description": "Unpacked Agent Plugins bundles.",
-      "type": "object"
-    },
-    "harnesses": {
-      "additionalProperties": {
-        "$ref": "#/definitions/HarnessConfig"
-      },
-      "description": "Harnesses managed on this machine (built-in harnesses and extra profiles).",
-      "type": "object"
-    },
-    "instructions": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/InstructionsConfig"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "description": "Single-file global instructions settings (for example `AGENTS.md`)."
-    },
-    "mcp": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/McpConfig"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "description": "MCP server declarations."
-    },
-    "skills": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/SkillsConfig"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "description": "Skill fan-out source settings."
-    }
-  },
-  "title": "Config",
-  "type": "object"
+  }
 }

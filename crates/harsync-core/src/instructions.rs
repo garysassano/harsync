@@ -2,7 +2,7 @@
 //! `~/.claude/CLAUDE.md`, `~/.kiro/steering/AGENTS.md`, etc.) with pre-attach
 //! origin backups, bounded drift backups, and clean restore on detach.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -84,13 +84,24 @@ pub enum InstructionAction {
 /// Complete read-only plan for global instructions syncing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InstructionsPlan {
-    /// Expanded source instruction file path.
+    /// Expanded root source instruction file path (empty when only scoped or restoring).
     pub source_file: PathBuf,
+    /// Per-target source instruction file (populated for every active target, including scoped targets).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub target_sources: BTreeMap<String, PathBuf>,
     /// Planned actions in deterministic order.
     pub actions: Vec<InstructionAction>,
 }
 
 impl InstructionsPlan {
+    /// Returns the instruction source file applicable to `target`.
+    pub fn source_for_target(&self, target: &str) -> &Path {
+        self.target_sources
+            .get(target)
+            .map(PathBuf::as_path)
+            .unwrap_or(&self.source_file)
+    }
+
     /// Returns true if applying this plan will mutate any file or symlink.
     pub fn has_changes(&self) -> bool {
         self.actions.iter().any(|a| {
@@ -128,7 +139,9 @@ pub fn plan_instructions(
     backups_root: &Path,
     env: &Env,
 ) -> anyhow::Result<Option<InstructionsPlan>> {
-    let Some(instr_cfg) = &config.instructions else {
+    let has_any_instr =
+        config.instructions.is_some() || !config.provenance.scope_instructions.is_empty();
+    if !has_any_instr {
         // If [instructions] was removed completely while state still owns links,
         // plan Restore for every previously owned target.
         if state.instructions.is_empty() {
@@ -144,39 +157,54 @@ pub fn plan_instructions(
             .collect();
         return Ok(Some(InstructionsPlan {
             source_file: PathBuf::new(),
+            target_sources: BTreeMap::new(),
             actions,
         }));
+    }
+
+    let validate_source = |raw: &str| -> anyhow::Result<PathBuf> {
+        let source_file = lexical_clean(&expand_home(raw, &env.home));
+        let meta = fs::metadata(&source_file).map_err(|err| {
+            anyhow::Error::new(
+                Coded::wrap(
+                    Code::ConfigInvalid,
+                    format!(
+                        "instructions source file unavailable: {}",
+                        source_file.display()
+                    ),
+                    err.into(),
+                )
+                .with("path", source_file.display().to_string()),
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(anyhow::Error::new(
+                Coded::new(
+                    Code::ConfigInvalid,
+                    format!(
+                        "instructions source is not a file: {}",
+                        source_file.display()
+                    ),
+                )
+                .with("path", source_file.display().to_string()),
+            ));
+        }
+        Ok(source_file)
     };
 
-    let source_file = lexical_clean(&expand_home(&instr_cfg.source, &env.home));
-    let meta = fs::metadata(&source_file).map_err(|err| {
-        anyhow::Error::new(
-            Coded::wrap(
-                Code::ConfigInvalid,
-                format!(
-                    "instructions source file unavailable: {}",
-                    source_file.display()
-                ),
-                err.into(),
-            )
-            .with("path", source_file.display().to_string()),
-        )
-    })?;
-    if !meta.is_file() {
-        return Err(anyhow::Error::new(
-            Coded::new(
-                Code::ConfigInvalid,
-                format!(
-                    "instructions source is not a file: {}",
-                    source_file.display()
-                ),
-            )
-            .with("path", source_file.display().to_string()),
-        ));
+    let root_source_file = match &config.instructions {
+        Some(ic) => validate_source(&ic.source)?,
+        None => PathBuf::new(),
+    };
+
+    let mut validated_scope_sources: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for (scope_id, ic) in &config.provenance.scope_instructions {
+        validated_scope_sources.insert(scope_id.clone(), validate_source(&ic.source)?);
     }
 
     let mut actions = Vec::new();
     let mut active_names = BTreeSet::new();
+    let mut target_sources = BTreeMap::new();
 
     for resolved in resolution.targets.values() {
         if !resolved.instructions_enabled {
@@ -191,7 +219,26 @@ pub fn plan_instructions(
             });
             continue;
         };
+        let source_file = if resolved.scope_id == crate::config::ROOT_SCOPE {
+            if config.instructions.is_none() {
+                actions.push(InstructionAction::Disabled {
+                    target: resolved.name.clone(),
+                });
+                continue;
+            }
+            root_source_file.clone()
+        } else {
+            let Some(sf) = validated_scope_sources.get(&resolved.scope_id) else {
+                actions.push(InstructionAction::Disabled {
+                    target: resolved.name.clone(),
+                });
+                continue;
+            };
+            sf.clone()
+        };
+
         active_names.insert(resolved.name.clone());
+        target_sources.insert(resolved.name.clone(), source_file.clone());
 
         let is_owned = state.instructions.contains_key(&resolved.name);
         let has_origin = has_origin_record(backups_root, target_path);
@@ -249,7 +296,7 @@ pub fn plan_instructions(
         actions.push(action);
     }
 
-    // Any previously owned target removed from config.instructions.targets gets cleanly restored.
+    // Any previously owned target removed from config gets cleanly restored.
     for (owned_target, rec) in &state.instructions {
         if !active_names.contains(owned_target) {
             actions.push(InstructionAction::Restore {
@@ -260,7 +307,8 @@ pub fn plan_instructions(
     }
 
     Ok(Some(InstructionsPlan {
-        source_file,
+        source_file: root_source_file,
+        target_sources,
         actions,
     }))
 }
@@ -284,10 +332,11 @@ pub fn apply_instructions(
                 adopt,
             } => {
                 if *adopt {
+                    let src = plan.source_for_target(target);
                     state.instructions.insert(
                         target.clone(),
                         InstructionRecord {
-                            source_path: plan.source_file.display().to_string(),
+                            source_path: src.display().to_string(),
                             target_path: target_path.display().to_string(),
                         },
                     );
@@ -298,15 +347,16 @@ pub fn apply_instructions(
                 target,
                 target_path,
             } => {
+                let src = plan.source_for_target(target);
                 if !has_origin_record(backups_root, target_path) {
                     record_origin_created(backups_root, target_path)?;
                 }
                 ensure_parent_dir(target_path)?;
-                create_file_symlink(&plan.source_file, target_path)?;
+                create_file_symlink(src, target_path)?;
                 state.instructions.insert(
                     target.clone(),
                     InstructionRecord {
-                        source_path: plan.source_file.display().to_string(),
+                        source_path: src.display().to_string(),
                         target_path: target_path.display().to_string(),
                     },
                 );
@@ -317,14 +367,15 @@ pub fn apply_instructions(
                 target_path,
                 was_symlink,
             } => {
+                let src = plan.source_for_target(target);
                 record_origin_existing(backups_root, target_path, *was_symlink)?;
                 remove_file_or_symlink(target_path)?;
                 ensure_parent_dir(target_path)?;
-                create_file_symlink(&plan.source_file, target_path)?;
+                create_file_symlink(src, target_path)?;
                 state.instructions.insert(
                     target.clone(),
                     InstructionRecord {
-                        source_path: plan.source_file.display().to_string(),
+                        source_path: src.display().to_string(),
                         target_path: target_path.display().to_string(),
                     },
                 );
@@ -335,14 +386,15 @@ pub fn apply_instructions(
                 target_path,
                 was_symlink,
             } => {
+                let src = plan.source_for_target(target);
                 record_drift_backup(backups_root, target_path, *was_symlink)?;
                 remove_file_or_symlink(target_path)?;
                 ensure_parent_dir(target_path)?;
-                create_file_symlink(&plan.source_file, target_path)?;
+                create_file_symlink(src, target_path)?;
                 state.instructions.insert(
                     target.clone(),
                     InstructionRecord {
-                        source_path: plan.source_file.display().to_string(),
+                        source_path: src.display().to_string(),
                         target_path: target_path.display().to_string(),
                     },
                 );

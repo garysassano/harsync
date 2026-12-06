@@ -1,41 +1,109 @@
-//! Desired-state TOML configuration (`~/.config/harsync/config.toml`).
+//! Desired-state TOML configuration (`~/.config/harsync/config.toml`) with
+//! composable layers (`[include].layers`) and additive per-tree scopes
+//! (`[include].scopes`).
 //!
-//! Every harness in use on the machine — built-in or extra profile — is
-//! declared once under `[harnesses.<name>]`. Skills, global instructions, MCP
-//! servers and bundles fan out across declared harnesses automatically with
-//! per-harness and per-server overrides when needed.
+//! Built-in harnesses and extra profiles live in `[harnesses]` using either
+//! `claude = true` / `omp = false` or an inline/subtable configuration. MCP
+//! servers live directly under `[mcp.<name>]`, bundles under `[bundles.<name>]`,
+//! and global defaults under `[settings]`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use serde::{Deserialize, Serialize};
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::paths::{Env, expand_home, lexical_clean};
 use crate::{Code, Coded, harnesses};
 
 /// Repository URL prefix for the published JSON Schema.
 pub const SCHEMA_URL_BASE: &str = "https://raw.githubusercontent.com/garysassano/harsync";
+
+/// Scope identifier for the root config file and its per-machine layers.
+pub const ROOT_SCOPE: &str = "root";
+
+/// Runtime provenance metadata recorded when loading a config (and any layers/scopes).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ConfigProvenance {
+    /// Root config file path (empty when parsed directly from a string).
+    pub root_path: PathBuf,
+    /// Per-machine layer files that existed and were merged in order.
+    pub loaded_layers: Vec<PathBuf>,
+    /// Additive scope files that matched `[include].scopes` and were merged.
+    pub loaded_scopes: Vec<PathBuf>,
+    /// Harness name -> owning scope ID (`ROOT_SCOPE` or scope file path string).
+    pub harness_scope: BTreeMap<String, String>,
+    /// Harness name -> declaring config file path.
+    pub harness_file: BTreeMap<String, PathBuf>,
+    /// MCP server name -> owning scope ID.
+    pub mcp_scope: BTreeMap<String, String>,
+    /// MCP server name -> declaring config file path.
+    pub mcp_file: BTreeMap<String, PathBuf>,
+    /// Bundle name -> owning scope ID.
+    pub bundle_scope: BTreeMap<String, String>,
+    /// Bundle name -> declaring config file path (used to locate sibling `harsync.lock`).
+    pub bundle_file: BTreeMap<String, PathBuf>,
+    /// Per-scope `[skills]` declarations (scoped strictly to harnesses in that scope).
+    pub scope_skills: BTreeMap<String, SkillsConfig>,
+    /// Per-scope `[instructions]` declarations (scoped strictly to harnesses in that scope).
+    pub scope_instructions: BTreeMap<String, InstructionsConfig>,
+}
 
 /// Top-level `harsync` desired-state configuration.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Optional per-machine layers and additive per-tree scopes (root config only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include: Option<IncludeConfig>,
+    /// Optional global defaults (root config only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<SettingsConfig>,
     /// Skill fan-out source settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills: Option<SkillsConfig>,
     /// Single-file global instructions settings (for example `AGENTS.md`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<InstructionsConfig>,
-    /// Harnesses managed on this machine (built-in harnesses and extra profiles).
+    /// Harnesses managed on this machine (`name = true`, `name = false`, or table).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub harnesses: BTreeMap<String, HarnessConfig>,
-    /// MCP server declarations.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mcp: Option<McpConfig>,
-    /// Unpacked Agent Plugins bundles.
+    pub harnesses: BTreeMap<String, HarnessEntry>,
+    /// Portable MCP server declarations (`[mcp.<name>]`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp: BTreeMap<String, McpServerConfig>,
+    /// Agent Plugins bundles (`[bundles.<name>]`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bundles: BTreeMap<String, BundleConfig>,
+    /// Provenance metadata populated by [`Config::load_with_includes`].
+    #[serde(skip)]
+    #[cfg_attr(test, schemars(skip))]
+    pub provenance: ConfigProvenance,
+}
+
+/// Composable file inclusion directives (allowed in the root config only).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct IncludeConfig {
+    /// Per-machine override files (missing files are ignored; entries replace root entries).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<String>,
+    /// Additive per-tree scope files or `*` globs (collisions are errors; untargeted resources stay within their scope).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+}
+
+/// Global `harsync` defaults (allowed in the root config only).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SettingsConfig {
+    /// Default per-server timeout in seconds for `harsync mcp check --live`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_timeout_secs: Option<u64>,
 }
 
 /// Skills fan-out settings.
@@ -57,6 +125,87 @@ pub struct SkillsConfig {
 pub struct InstructionsConfig {
     /// Source instruction file (for example `~/.agents/AGENTS.md`).
     pub source: String,
+}
+
+/// A `[harnesses]` entry: either a boolean (`claude = true` / `omp = false`) or
+/// a detailed [`HarnessConfig`] table (`antigravity = { skills = true }`).
+///
+/// Uses a custom Serde visitor rather than `#[serde(untagged)]` so typos inside
+/// tables report exact `deny_unknown_fields` diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HarnessEntry {
+    /// Simple enable/disable flag (`false` is equivalent to omitting the harness).
+    Enabled(bool),
+    /// Full harness or profile configuration table.
+    Detailed(HarnessConfig),
+}
+
+impl HarnessEntry {
+    /// Returns the effective [`HarnessConfig`], or `None` when disabled (`false`).
+    pub fn as_config(&self) -> Option<HarnessConfig> {
+        match self {
+            Self::Enabled(false) => None,
+            Self::Enabled(true) => Some(HarnessConfig::default()),
+            Self::Detailed(cfg) => Some(cfg.clone()),
+        }
+    }
+
+    /// Returns true when this entry explicitly disables a harness (`= false`).
+    pub fn is_disabled(&self) -> bool {
+        matches!(self, Self::Enabled(false))
+    }
+}
+
+impl Serialize for HarnessEntry {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Enabled(v) => serializer.serialize_bool(*v),
+            Self::Detailed(cfg) => cfg.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for HarnessEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct HarnessEntryVisitor;
+
+        impl<'de> Visitor<'de> for HarnessEntryVisitor {
+            type Value = HarnessEntry;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a boolean or harness configuration table")
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(HarnessEntry::Enabled(value))
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                let cfg = HarnessConfig::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Ok(HarnessEntry::Detailed(cfg))
+            }
+        }
+
+        deserializer.deserialize_any(HarnessEntryVisitor)
+    }
+}
+
+#[cfg(test)]
+impl schemars::JsonSchema for HarnessEntry {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("HarnessEntry")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let detailed = generator.subschema_for::<HarnessConfig>();
+        schemars::json_schema!({
+            "description": "Enable with `true`, disable/remove in a layer with `false`, or configure options in a table.",
+            "anyOf": [
+                { "type": "boolean" },
+                detailed
+            ]
+        })
+    }
 }
 
 /// Declaration of one harness or extra profile under `[harnesses.<name>]`.
@@ -103,16 +252,6 @@ impl HarnessConfig {
     }
 }
 
-/// MCP configuration section.
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct McpConfig {
-    /// Named MCP servers managed by `harsync`.
-    #[serde(default)]
-    pub servers: BTreeMap<String, McpServerConfig>,
-}
-
 /// MCP server transport kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -139,11 +278,11 @@ pub enum EnvValue {
 }
 
 /// Portable MCP server declaration rendered into each target harness's native format.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct McpServerConfig {
-    /// Server transport (`stdio` or `streamable-http`).
+    /// Server transport (`stdio` or `streamable-http`). Inferred from `command`/`url` when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<McpTransport>,
     /// Executable name or path for `stdio` servers.
@@ -152,7 +291,10 @@ pub struct McpServerConfig {
     /// Command-line arguments for `stdio` servers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
-    /// Environment variables passed to `stdio` servers.
+    /// Environment variable names passed through unchanged (`VAR = { from_env = "VAR" }`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pass_env: Vec<String>,
+    /// Explicit environment variables (literals or `{ from_env = "SOURCE_VAR" }` renames).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, EnvValue>,
     /// Endpoint URL for `streamable-http` servers.
@@ -165,7 +307,7 @@ pub struct McpServerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bearer_token_env: Option<String>,
     /// Optional allowlist of declared harnesses to sync this server to.
-    /// Omit to sync to every declared harness with `mcp = true`.
+    /// Omit to sync to every MCP-enabled harness in the declaring scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub targets: Option<Vec<String>>,
     /// Optional list of declared harnesses to exclude from this server (mutually exclusive with `targets`).
@@ -176,7 +318,23 @@ pub struct McpServerConfig {
     pub options: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
 }
 
-/// Agent Plugins bundle declaration.
+impl McpServerConfig {
+    /// Returns the merged environment map combining `pass_env` (as same-name
+    /// `FromEnv` entries) with explicit `env` entries.
+    pub fn effective_env(&self) -> BTreeMap<String, EnvValue> {
+        let mut merged = self.env.clone();
+        for var in &self.pass_env {
+            merged
+                .entry(var.clone())
+                .or_insert_with(|| EnvValue::FromEnv {
+                    from_env: var.clone(),
+                });
+        }
+        merged
+    }
+}
+
+/// Agent Plugins bundle declaration (`[bundles.<name>]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -186,47 +344,88 @@ pub struct BundleConfig {
     /// Plugin name inside the source repository (defaults to the bundle table name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin: Option<String>,
+    /// Optional Git ref (branch, tag, or commit SHA) requested for this bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
     /// Optional subdirectory inside `[skills].source` to unpack bundle skills into.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub into: Option<String>,
-    /// Skill selection inside this bundle.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub skills: Option<SelectionConfig>,
-    /// MCP server selection and optional target routing inside this bundle.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mcp: Option<BundleMcpSelectionConfig>,
-}
-
-/// Include/exclude item selection (mutually exclusive).
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct SelectionConfig {
-    /// Explicit allowlist of item names to unpack.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub include: Option<Vec<String>>,
-    /// Denylist of item names (`[]` selects all current and future upstream items).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exclude: Option<Vec<String>>,
-}
-
-/// Bundle MCP selection and optional target narrowing.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct BundleMcpSelectionConfig {
-    /// Explicit allowlist of MCP server names to unpack.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub include: Option<Vec<String>>,
-    /// Denylist of MCP server names (`[]` selects all current and future upstream servers).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exclude: Option<Vec<String>>,
-    /// Optional target allowlist assigned to unpacked MCP servers (omit for all MCP-enabled harnesses).
+    /// Skill names to unpack (`["*"]` selects all current and future upstream skills).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    /// Skill names to exclude (valid only when `skills = ["*"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_skills: Vec<String>,
+    /// MCP server names to enable (`["*"]` selects all current and future upstream servers).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<String>,
+    /// MCP server names to exclude (valid only when `mcp = ["*"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_mcp: Vec<String>,
+    /// Optional target allowlist applied to MCP servers supplied by this bundle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub targets: Option<Vec<String>>,
-    /// Optional target exclusion list assigned to unpacked MCP servers.
+    /// Optional target exclusion list applied to MCP servers supplied by this bundle.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_targets: Vec<String>,
+    /// Per-server routing and secret/env overrides for MCP servers supplied by this bundle.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub overrides: BTreeMap<String, BundleMcpOverride>,
+}
+
+impl BundleConfig {
+    /// Returns true if `skills` selects all upstream skills (`["*"]`).
+    pub fn selects_all_skills(&self) -> bool {
+        self.skills.len() == 1 && self.skills[0] == "*"
+    }
+
+    /// Returns true if `mcp` selects all upstream MCP servers (`["*"]`).
+    pub fn selects_all_mcp(&self) -> bool {
+        self.mcp.len() == 1 && self.mcp[0] == "*"
+    }
+
+    /// Returns whether a skill name is selected by this bundle declaration.
+    pub fn selects_skill(&self, name: &str) -> bool {
+        if self.selects_all_skills() {
+            !self.exclude_skills.iter().any(|e| e == name)
+        } else {
+            self.skills.iter().any(|i| i == name)
+        }
+    }
+
+    /// Returns whether an MCP server name is selected by this bundle declaration.
+    pub fn selects_mcp(&self, name: &str) -> bool {
+        if self.selects_all_mcp() {
+            !self.exclude_mcp.iter().any(|e| e == name)
+        } else {
+            self.mcp.iter().any(|i| i == name)
+        }
+    }
+}
+
+/// Restricted per-server override under `[bundles.<bundle>.overrides.<server>]`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BundleMcpOverride {
+    /// Override target allowlist for this bundled server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<String>>,
+    /// Override target exclusion list for this bundled server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_targets: Vec<String>,
+    /// Additional same-name environment variables to pass through.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pass_env: Vec<String>,
+    /// Additional or overridden `env` entries.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, EnvValue>,
+    /// Additional or overridden HTTP headers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, EnvValue>,
+    /// Override bearer token environment variable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearer_token_env: Option<String>,
 }
 
 /// Result of checking the `#:schema` directive at the top of a config file.
@@ -280,16 +479,10 @@ pub fn check_schema_header(raw: &str, version: &str) -> SchemaHeaderStatus {
     SchemaHeaderStatus::Missing { suggested }
 }
 
-/// Folds any path values under `home` back to `~/` inside a TOML document while
-/// preserving existing comments, formatting, and key ordering.
+/// Folds absolute home directory prefixes back to `~/` in a TOML document's
+/// path fields while preserving comments and formatting.
 pub fn fold_document_home_paths(raw: &str, home: &Path) -> anyhow::Result<String> {
-    let mut doc: toml_edit::DocumentMut = raw.parse().map_err(|err| {
-        anyhow::Error::new(Coded::wrap(
-            Code::ConfigInvalid,
-            "invalid TOML document",
-            anyhow::Error::new(err),
-        ))
-    })?;
+    let mut doc: toml_edit::DocumentMut = raw.parse().context("parsing TOML for home folding")?;
 
     fold_table_string(&mut doc, &["skills", "source"], home);
     fold_table_string(&mut doc, &["instructions", "source"], home);
@@ -311,68 +504,6 @@ pub fn fold_document_home_paths(raw: &str, home: &Path) -> anyhow::Result<String
     }
 
     Ok(doc.to_string())
-}
-
-/// Applies surgical `[mcp.servers.<name>]` additions/updates/removals and
-/// optional `[bundles.<name>]` removal to a raw TOML configuration document,
-/// preserving surrounding comments, `#:schema` directives, and `~/` path folding.
-pub fn apply_bundle_config_edits(
-    raw: &str,
-    mcp_updates: &BTreeMap<String, Option<McpServerConfig>>,
-    remove_bundle: Option<&str>,
-    home: &Path,
-) -> anyhow::Result<String> {
-    let mut doc: toml_edit::DocumentMut = raw.parse().context("parsing TOML config for update")?;
-
-    if !mcp_updates.is_empty() {
-        let has_inserts = mcp_updates.values().any(Option::is_some);
-        if has_inserts {
-            if !doc.contains_key("mcp") {
-                let mut t = toml_edit::Table::new();
-                t.set_implicit(true);
-                doc.insert("mcp", toml_edit::Item::Table(t));
-            }
-            if let Some(mcp_table) = doc.get_mut("mcp").and_then(|i| i.as_table_mut())
-                && !mcp_table.contains_key("servers")
-            {
-                let mut t = toml_edit::Table::new();
-                t.set_implicit(true);
-                mcp_table.insert("servers", toml_edit::Item::Table(t));
-            }
-        }
-
-        if let Some(servers_table) = doc
-            .get_mut("mcp")
-            .and_then(|i| i.as_table_mut())
-            .and_then(|m| m.get_mut("servers"))
-            .and_then(|s| s.as_table_mut())
-        {
-            for (name, maybe_srv) in mcp_updates {
-                match maybe_srv {
-                    Some(srv) => {
-                        let rendered = toml::to_string(srv).with_context(|| {
-                            format!("serializing MCP server '{name}' for config update")
-                        })?;
-                        let sub: toml_edit::DocumentMut = rendered
-                            .parse()
-                            .context("parsing rendered MCP server TOML")?;
-                        servers_table.insert(name, toml_edit::Item::Table(sub.as_table().clone()));
-                    }
-                    None => {
-                        servers_table.remove(name);
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(bundle_name) = remove_bundle
-        && let Some(bundles) = doc.get_mut("bundles").and_then(|i| i.as_table_mut())
-    {
-        bundles.remove(bundle_name);
-    }
-
-    fold_document_home_paths(&doc.to_string(), home)
 }
 
 fn fold_table_string(doc: &mut toml_edit::DocumentMut, path: &[&str], home: &Path) {
@@ -421,7 +552,7 @@ pub fn default_config_path() -> anyhow::Result<PathBuf> {
     Ok(home.join(".config").join("harsync").join("config.toml"))
 }
 
-/// Resolves the configuration path from `--config`, `$HARSYNC_CONFIG`, or the default path.
+/// Resolves the configuration file path from CLI flag, `$HARSYNC_CONFIG`, or default.
 pub fn resolve_config_path(explicit: Option<&Path>) -> anyhow::Result<PathBuf> {
     if let Some(path) = explicit {
         return Ok(path.to_path_buf());
@@ -437,7 +568,9 @@ pub fn resolve_config_path(explicit: Option<&Path>) -> anyhow::Result<PathBuf> {
 fn home_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        std::env::var_os("USERPROFILE").map(PathBuf::from)
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
     }
     #[cfg(not(windows))]
     {
@@ -446,345 +579,917 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 impl Config {
-    /// Parses and validates a TOML configuration string.
+    /// Parses and validates a single TOML configuration string.
     pub fn parse(raw: &str) -> anyhow::Result<Self> {
-        let config: Self = toml::from_str(raw).map_err(|err| {
-            anyhow::Error::new(Coded::wrap(
-                Code::ConfigInvalid,
-                "invalid configuration syntax",
-                err.into(),
-            ))
-        })?;
-        config.validate()?;
-        Ok(config)
+        let mut cfg = Self::parse_raw(raw, None)?;
+        cfg.record_single_file_provenance(Path::new(""));
+        cfg.validate()?;
+        Ok(cfg)
     }
 
-    /// Reads, parses, and validates a configuration file from disk.
+    /// Loads a single configuration file (without resolving `[include]`).
     pub fn load(path: &Path) -> anyhow::Result<(Self, String)> {
-        let raw = std::fs::read_to_string(path).map_err(|err| {
-            anyhow::Error::new(
-                Coded::wrap(
-                    Code::ConfigInvalid,
-                    format!("reading configuration {}", path.display()),
-                    err.into(),
-                )
-                .with("path", path.display().to_string()),
+        let raw = fs::read_to_string(path).map_err(|err| {
+            Coded::wrap(
+                Code::ConfigInvalid,
+                format!("failed to read config file {}", path.display()),
+                err.into(),
             )
+            .with("path", path.display().to_string())
         })?;
-        let config = Self::parse(&raw).map_err(|err| {
-            if crate::classify(&err).0 == Code::ConfigInvalid {
-                anyhow::Error::new(
+        let mut cfg = Self::parse_raw(&raw, Some(path))?;
+        cfg.record_single_file_provenance(path);
+        cfg.validate()?;
+        Ok((cfg, raw))
+    }
+
+    /// Loads the root configuration file together with any `[include].layers`
+    /// (per-machine overrides) and `[include].scopes` (additive per-tree scopes).
+    pub fn load_with_includes(path: &Path, env: &Env) -> anyhow::Result<(Self, String)> {
+        let raw = fs::read_to_string(path).map_err(|err| {
+            Coded::wrap(
+                Code::ConfigInvalid,
+                format!("failed to read config file {}", path.display()),
+                err.into(),
+            )
+            .with("path", path.display().to_string())
+        })?;
+        let root_path = lexical_clean(path);
+        let root_dir = root_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        let mut merged = Self::parse_raw(&raw, Some(&root_path))?;
+        merged.record_single_file_provenance(&root_path);
+
+        let include_cfg = merged.include.clone();
+        if let Some(inc) = include_cfg {
+            // 1. Layers: optional per-machine files; entry-level replacement.
+            for raw_layer in &inc.layers {
+                let layer_path = resolve_include_path(raw_layer, &root_dir, &env.home);
+                if !layer_path.exists() {
+                    continue;
+                }
+                let layer_raw = fs::read_to_string(&layer_path).map_err(|err| {
                     Coded::wrap(
                         Code::ConfigInvalid,
-                        format!("invalid configuration in {}", path.display()),
-                        err,
+                        format!("failed to read layer file {}", layer_path.display()),
+                        err.into(),
                     )
-                    .with("path", path.display().to_string()),
-                )
-            } else {
-                err
+                    .with("path", layer_path.display().to_string())
+                })?;
+                let layer = Self::parse_raw(&layer_raw, Some(&layer_path))?;
+                if layer.include.is_some() {
+                    return Err(anyhow::Error::new(
+                        Coded::new(
+                            Code::ConfigInvalid,
+                            format!(
+                                "{}: [include] is allowed in the root config only",
+                                layer_path.display()
+                            ),
+                        )
+                        .with("path", layer_path.display().to_string()),
+                    ));
+                }
+                if layer.settings.is_some() {
+                    return Err(anyhow::Error::new(
+                        Coded::new(
+                            Code::ConfigInvalid,
+                            format!(
+                                "{}: [settings] is allowed in the root config only",
+                                layer_path.display()
+                            ),
+                        )
+                        .with("path", layer_path.display().to_string()),
+                    ));
+                }
+                if let Some(s) = layer.skills {
+                    merged.skills = Some(s);
+                }
+                if let Some(i) = layer.instructions {
+                    merged.instructions = Some(i);
+                }
+                for (name, entry) in layer.harnesses {
+                    if entry.is_disabled() {
+                        merged.harnesses.remove(&name);
+                        merged.provenance.harness_scope.remove(&name);
+                        merged.provenance.harness_file.remove(&name);
+                    } else {
+                        merged.harnesses.insert(name.clone(), entry);
+                        merged
+                            .provenance
+                            .harness_scope
+                            .insert(name.clone(), ROOT_SCOPE.to_string());
+                        merged
+                            .provenance
+                            .harness_file
+                            .insert(name, layer_path.clone());
+                    }
+                }
+                for (name, srv) in layer.mcp {
+                    merged.mcp.insert(name.clone(), srv);
+                    merged
+                        .provenance
+                        .mcp_scope
+                        .insert(name.clone(), ROOT_SCOPE.to_string());
+                    merged.provenance.mcp_file.insert(name, layer_path.clone());
+                }
+                for (name, bundle) in layer.bundles {
+                    merged.bundles.insert(name.clone(), bundle);
+                    merged
+                        .provenance
+                        .bundle_scope
+                        .insert(name.clone(), ROOT_SCOPE.to_string());
+                    merged
+                        .provenance
+                        .bundle_file
+                        .insert(name, layer_path.clone());
+                }
+                merged.provenance.loaded_layers.push(layer_path);
             }
-        })?;
-        Ok((config, raw))
+
+            // 2. Scopes: additive per-tree files or `*` globs; collisions are errors.
+            let mut scope_paths = Vec::new();
+            let mut seen_scopes = BTreeSet::new();
+            for pattern in &inc.scopes {
+                for matched in expand_scope_glob(pattern, &root_dir, &env.home) {
+                    let clean = lexical_clean(&matched);
+                    if clean != root_path && seen_scopes.insert(clean.clone()) {
+                        scope_paths.push(clean);
+                    }
+                }
+            }
+            scope_paths.sort();
+
+            for scope_path in scope_paths {
+                let scope_raw = fs::read_to_string(&scope_path).map_err(|err| {
+                    Coded::wrap(
+                        Code::ConfigInvalid,
+                        format!("failed to read scope file {}", scope_path.display()),
+                        err.into(),
+                    )
+                    .with("path", scope_path.display().to_string())
+                })?;
+                let scope_cfg = Self::parse_raw(&scope_raw, Some(&scope_path))?;
+                if scope_cfg.include.is_some() {
+                    return Err(anyhow::Error::new(
+                        Coded::new(
+                            Code::ConfigInvalid,
+                            format!(
+                                "{}: [include] is allowed in the root config only",
+                                scope_path.display()
+                            ),
+                        )
+                        .with("path", scope_path.display().to_string()),
+                    ));
+                }
+                if scope_cfg.settings.is_some() {
+                    return Err(anyhow::Error::new(
+                        Coded::new(
+                            Code::ConfigInvalid,
+                            format!(
+                                "{}: [settings] is allowed in the root config only",
+                                scope_path.display()
+                            ),
+                        )
+                        .with("path", scope_path.display().to_string()),
+                    ));
+                }
+
+                let scope_id = scope_path.display().to_string();
+
+                if let Some(s) = scope_cfg.skills {
+                    merged.provenance.scope_skills.insert(scope_id.clone(), s);
+                }
+                if let Some(i) = scope_cfg.instructions {
+                    merged
+                        .provenance
+                        .scope_instructions
+                        .insert(scope_id.clone(), i);
+                }
+
+                for (name, entry) in scope_cfg.harnesses {
+                    if entry.is_disabled() {
+                        return Err(anyhow::Error::new(
+                            Coded::new(
+                                Code::ConfigInvalid,
+                                format!(
+                                    "{}: scope files are additive only and cannot set harnesses.{name} = false",
+                                    scope_path.display()
+                                ),
+                            )
+                            .with("path", scope_path.display().to_string())
+                            .with("harness", name),
+                        ));
+                    }
+                    if let Some(prev_file) = merged.provenance.harness_file.get(&name) {
+                        return Err(anyhow::Error::new(
+                            Coded::new(
+                                Code::ConfigInvalid,
+                                format!(
+                                    "harnesses.{name} declared in both {} and {}",
+                                    prev_file.display(),
+                                    scope_path.display()
+                                ),
+                            )
+                            .with("harness", name),
+                        ));
+                    }
+                    merged.harnesses.insert(name.clone(), entry);
+                    merged
+                        .provenance
+                        .harness_scope
+                        .insert(name.clone(), scope_id.clone());
+                    merged
+                        .provenance
+                        .harness_file
+                        .insert(name, scope_path.clone());
+                }
+
+                for (name, srv) in scope_cfg.mcp {
+                    if let Some(prev_file) = merged.provenance.mcp_file.get(&name) {
+                        return Err(anyhow::Error::new(
+                            Coded::new(
+                                Code::ConfigInvalid,
+                                format!(
+                                    "mcp.{name} declared in both {} and {}",
+                                    prev_file.display(),
+                                    scope_path.display()
+                                ),
+                            )
+                            .with("server", name),
+                        ));
+                    }
+                    merged.mcp.insert(name.clone(), srv);
+                    merged
+                        .provenance
+                        .mcp_scope
+                        .insert(name.clone(), scope_id.clone());
+                    merged.provenance.mcp_file.insert(name, scope_path.clone());
+                }
+
+                for (name, bundle) in scope_cfg.bundles {
+                    if let Some(prev_file) = merged.provenance.bundle_file.get(&name) {
+                        return Err(anyhow::Error::new(
+                            Coded::new(
+                                Code::ConfigInvalid,
+                                format!(
+                                    "bundles.{name} declared in both {} and {}",
+                                    prev_file.display(),
+                                    scope_path.display()
+                                ),
+                            )
+                            .with("bundle", name),
+                        ));
+                    }
+                    merged.bundles.insert(name.clone(), bundle);
+                    merged
+                        .provenance
+                        .bundle_scope
+                        .insert(name.clone(), scope_id.clone());
+                    merged
+                        .provenance
+                        .bundle_file
+                        .insert(name, scope_path.clone());
+                }
+
+                merged.provenance.loaded_scopes.push(scope_path);
+            }
+        }
+
+        // Remove any root entries explicitly set to `false` so `false` == absent.
+        let disabled: Vec<String> = merged
+            .harnesses
+            .iter()
+            .filter(|(_, e)| e.is_disabled())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for name in disabled {
+            merged.harnesses.remove(&name);
+            merged.provenance.harness_scope.remove(&name);
+            merged.provenance.harness_file.remove(&name);
+        }
+
+        merged.validate()?;
+        Ok((merged, raw))
     }
 
-    /// Returns the effective MCP target harness names for a server or bundle.
+    fn parse_raw(raw: &str, path: Option<&Path>) -> anyhow::Result<Self> {
+        toml::from_str(raw).map_err(|err| {
+            let msg = match path {
+                Some(p) => format!("invalid TOML in {}: {err}", p.display()),
+                None => format!("invalid TOML configuration: {err}"),
+            };
+            let mut coded = Coded::wrap(Code::ConfigInvalid, msg, err.into());
+            if let Some(p) = path {
+                coded = coded.with("path", p.display().to_string());
+            }
+            anyhow::Error::new(coded)
+        })
+    }
+
+    fn record_single_file_provenance(&mut self, path: &Path) {
+        self.provenance.root_path = path.to_path_buf();
+        let file = path.to_path_buf();
+        for name in self.harnesses.keys() {
+            self.provenance
+                .harness_scope
+                .insert(name.clone(), ROOT_SCOPE.to_string());
+            self.provenance
+                .harness_file
+                .insert(name.clone(), file.clone());
+        }
+        for name in self.mcp.keys() {
+            self.provenance
+                .mcp_scope
+                .insert(name.clone(), ROOT_SCOPE.to_string());
+            self.provenance.mcp_file.insert(name.clone(), file.clone());
+        }
+        for name in self.bundles.keys() {
+            self.provenance
+                .bundle_scope
+                .insert(name.clone(), ROOT_SCOPE.to_string());
+            self.provenance
+                .bundle_file
+                .insert(name.clone(), file.clone());
+        }
+    }
+
+    /// Returns enabled harnesses (excluding `= false`) as `(name, HarnessConfig)`.
+    pub fn enabled_harnesses(&self) -> Vec<(&str, HarnessConfig)> {
+        self.harnesses
+            .iter()
+            .filter_map(|(name, entry)| entry.as_config().map(|cfg| (name.as_str(), cfg)))
+            .collect()
+    }
+
+    /// Returns the owning scope ID for a harness (`ROOT_SCOPE` if unset).
+    pub fn harness_scope(&self, name: &str) -> &str {
+        self.provenance
+            .harness_scope
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or(ROOT_SCOPE)
+    }
+
+    /// Returns the owning scope ID for a declared MCP server (`ROOT_SCOPE` if unset).
+    pub fn mcp_scope(&self, name: &str) -> &str {
+        self.provenance
+            .mcp_scope
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or(ROOT_SCOPE)
+    }
+
+    /// Returns the owning scope ID for a declared bundle (`ROOT_SCOPE` if unset).
+    pub fn bundle_scope(&self, name: &str) -> &str {
+        self.provenance
+            .bundle_scope
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or(ROOT_SCOPE)
+    }
+
+    /// Returns the `[skills]` config applicable to `scope_id`.
+    pub fn skills_for_scope(&self, scope_id: &str) -> Option<&SkillsConfig> {
+        if scope_id == ROOT_SCOPE {
+            self.skills.as_ref()
+        } else {
+            self.provenance.scope_skills.get(scope_id)
+        }
+    }
+
+    /// Returns the `[instructions]` config applicable to `scope_id`.
+    pub fn instructions_for_scope(&self, scope_id: &str) -> Option<&InstructionsConfig> {
+        if scope_id == ROOT_SCOPE {
+            self.instructions.as_ref()
+        } else {
+            self.provenance.scope_instructions.get(scope_id)
+        }
+    }
+
+    /// Returns the sorted list of enabled harness names supporting MCP within
+    /// `scope_id`.
+    pub fn default_mcp_targets_in_scope(&self, scope_id: &str) -> Vec<String> {
+        let mut targets = Vec::new();
+        for (name, hcfg) in self.enabled_harnesses() {
+            if !hcfg.mcp || self.harness_scope(name) != scope_id {
+                continue;
+            }
+            let agent = hcfg
+                .agent
+                .as_deref()
+                .and_then(harnesses::canonical_name)
+                .or_else(|| harnesses::canonical_name(name));
+            if let Some(canonical) = agent
+                && harnesses::find(canonical).is_some_and(|s| s.mcp.is_some())
+            {
+                targets.push(name.to_string());
+            }
+        }
+        targets
+    }
+
+    /// Computes effective MCP targets for a server or bundle declared in `scope_id`.
     ///
-    /// When `targets` is `None`, selects every declared harness with `mcp = true`
-    /// minus `exclude_targets`. When `targets` is `Some(list)`, selects those
-    /// declared harnesses directly.
+    /// - If `targets` is `Some(list)`: uses that explicit list (may cross scopes).
+    /// - Otherwise: all MCP-enabled harnesses in `scope_id` minus `exclude_targets`.
+    pub fn effective_mcp_targets_in_scope(
+        &self,
+        scope_id: &str,
+        targets: Option<&[String]>,
+        exclude_targets: &[String],
+    ) -> Vec<String> {
+        if let Some(explicit) = targets {
+            return explicit.to_vec();
+        }
+        let excluded: BTreeSet<&str> = exclude_targets.iter().map(String::as_str).collect();
+        self.default_mcp_targets_in_scope(scope_id)
+            .into_iter()
+            .filter(|name| !excluded.contains(name.as_str()))
+            .collect()
+    }
+
+    /// Convenience wrapper computing effective MCP targets in [`ROOT_SCOPE`].
     pub fn effective_mcp_targets(
         &self,
         targets: Option<&[String]>,
         exclude_targets: &[String],
     ) -> Vec<String> {
-        if let Some(explicit) = targets {
-            return explicit
-                .iter()
-                .map(|t| self.canonical_declared_name(t).unwrap_or(t).to_string())
-                .collect();
-        }
-        let excluded: BTreeSet<&str> = exclude_targets
-            .iter()
-            .map(|t| self.canonical_declared_name(t).unwrap_or(t.as_str()))
-            .collect();
-        self.harnesses
-            .iter()
-            .filter(|(name, cfg)| cfg.mcp && !excluded.contains(name.as_str()))
-            .map(|(name, _)| name.clone())
-            .collect()
+        self.effective_mcp_targets_in_scope(ROOT_SCOPE, targets, exclude_targets)
     }
 
-    /// Resolves a target name (or built-in alias) to the key declared in `self.harnesses`.
-    pub fn canonical_declared_name<'a>(&'a self, raw: &'a str) -> Option<&'a str> {
-        if let Some((key, _)) = self.harnesses.get_key_value(raw) {
-            return Some(key.as_str());
-        }
-        let canonical = harnesses::canonical_name(raw)?;
-        self.harnesses
-            .iter()
-            .find(|(k, cfg)| !cfg.is_profile() && harnesses::canonical_name(k) == Some(canonical))
-            .map(|(k, _)| k.as_str())
-    }
-
-    /// Validates cross-field invariants across harnesses, skills, instructions, MCP and bundles.
+    /// Validates semantic constraints across harnesses, profiles, MCP servers, and bundles.
     pub fn validate(&self) -> anyhow::Result<()> {
-        let mut seen_builtin_plain = BTreeSet::new();
-        let mut seen_config_dirs = BTreeSet::new();
-
-        for (name, hcfg) in &self.harnesses {
-            validate_identifier(name, "harnesses")?;
-            if name == "none" {
-                return Err(config_invalid("harnesses.none: 'none' is reserved"));
-            }
-
-            let has_agent = hcfg.agent.is_some();
-            let has_dir = hcfg.config_dir.is_some();
-
-            if has_agent != has_dir {
-                return Err(config_invalid(format!(
-                    "harnesses.{name}: extra profiles must set both `agent` and `config_dir`"
-                )));
-            }
-
-            if has_dir {
-                // Extra profile entry (e.g. `[harnesses.claude-work]`).
-                if harnesses::find(name).is_some() {
-                    return Err(config_invalid(format!(
-                        "harnesses.{name}: profile name collides with built-in harness '{name}'"
-                    )));
-                }
-                let agent = hcfg.agent.as_deref().unwrap();
-                if !harnesses::supports_accounts(agent) {
-                    return Err(config_invalid(format!(
-                        "harnesses.{name}.agent: '{agent}' does not support isolated config_dir profiles"
-                    )));
-                }
-                let dir = hcfg.config_dir.as_deref().unwrap();
-                if !is_absolute_or_tilde(dir) {
-                    return Err(config_invalid(format!(
-                        "harnesses.{name}.config_dir: must be an absolute or ~/ path"
-                    )));
-                }
-                if !seen_config_dirs.insert(dir.trim_end_matches('/').to_string()) {
-                    return Err(config_invalid(format!(
-                        "harnesses.{name}.config_dir: duplicates another profile's config_dir"
-                    )));
-                }
-            } else {
-                // Built-in harness entry (e.g. `[harnesses.claude]`).
-                let Some(canonical) = harnesses::canonical_name(name) else {
-                    return Err(anyhow::Error::new(
-                        Coded::new(
-                            Code::HarnessNotFound,
-                            format!(
-                                "harnesses.{name}: unknown built-in harness (set `agent` and `config_dir` for an extra profile)"
-                            ),
-                        )
-                        .with("harness", name.as_str()),
-                    ));
-                };
-                if !seen_builtin_plain.insert(canonical) {
-                    return Err(config_invalid(format!(
-                        "harnesses.{name}: duplicates built-in harness '{canonical}'"
-                    )));
-                }
-            }
-        }
-
         if let Some(skills) = &self.skills
             && skills.source.trim().is_empty()
         {
-            return Err(config_invalid("skills.source: cannot be empty"));
+            return Err(anyhow::Error::new(Coded::new(
+                Code::ConfigInvalid,
+                "skills.source must not be empty",
+            )));
         }
 
         if let Some(instructions) = &self.instructions
             && instructions.source.trim().is_empty()
         {
-            return Err(config_invalid("instructions.source: cannot be empty"));
+            return Err(anyhow::Error::new(Coded::new(
+                Code::ConfigInvalid,
+                "instructions.source must not be empty",
+            )));
         }
 
-        if let Some(mcp) = &self.mcp {
-            for (name, server) in &mcp.servers {
-                validate_server_name(name)?;
-                let has_cmd = server
-                    .command
-                    .as_deref()
-                    .is_some_and(|c| !c.trim().is_empty());
-                let has_url = server.url.as_deref().is_some_and(|u| !u.trim().is_empty());
-                if has_cmd == has_url {
-                    return Err(config_invalid(format!(
-                        "mcp.servers.{name}: set exactly one of command or url"
-                    )));
+        let mut seen_canonical_builtins: BTreeMap<&'static str, String> = BTreeMap::new();
+        let mut declared_targets: BTreeSet<String> = BTreeSet::new();
+
+        for (name, hcfg) in self.enabled_harnesses() {
+            if hcfg.agent.is_some() || hcfg.config_dir.is_some() {
+                // Extra profile: both `agent` and `config_dir` are required.
+                if harnesses::find(name).is_some() {
+                    return Err(anyhow::Error::new(
+                        Coded::new(
+                            Code::ConfigInvalid,
+                            format!(
+                                "harnesses.{name}: profile name cannot collide with built-in harness '{name}'; pick a distinct profile name such as '{name}-work'"
+                            ),
+                        )
+                        .with("harness", name),
+                    ));
                 }
-                match server.transport {
-                    Some(McpTransport::Stdio) if !has_cmd => {
-                        return Err(config_invalid(format!(
-                            "mcp.servers.{name}: stdio transport requires command"
-                        )));
-                    }
-                    Some(McpTransport::StreamableHttp) if !has_url => {
-                        return Err(config_invalid(format!(
-                            "mcp.servers.{name}: streamable-http transport requires url"
-                        )));
-                    }
-                    _ => {}
+                let Some(agent_raw) = hcfg.agent.as_deref() else {
+                    return Err(anyhow::Error::new(
+                        Coded::new(
+                            Code::ConfigInvalid,
+                            format!(
+                                "harnesses.{name}: extra profile with config_dir must also set `agent`"
+                            ),
+                        )
+                        .with("harness", name),
+                    ));
+                };
+                let Some(dir) = hcfg.config_dir.as_deref() else {
+                    return Err(anyhow::Error::new(
+                        Coded::new(
+                            Code::ConfigInvalid,
+                            format!(
+                                "harnesses.{name}: extra profile with agent must also set `config_dir`"
+                            ),
+                        )
+                        .with("harness", name),
+                    ));
+                };
+                if dir.trim().is_empty() {
+                    return Err(anyhow::Error::new(
+                        Coded::new(
+                            Code::ConfigInvalid,
+                            format!("harnesses.{name}.config_dir must not be empty"),
+                        )
+                        .with("harness", name),
+                    ));
                 }
-                if server.targets.is_some() && !server.exclude_targets.is_empty() {
-                    return Err(config_invalid(format!(
-                        "mcp.servers.{name}: targets and exclude_targets are mutually exclusive"
-                    )));
+                let Some(canonical) = harnesses::canonical_name(agent_raw) else {
+                    return Err(anyhow::Error::new(
+                        Coded::new(
+                            Code::HarnessNotFound,
+                            format!("harnesses.{name}: unknown harness '{agent_raw}'"),
+                        )
+                        .with("harness", name)
+                        .with("agent", agent_raw),
+                    ));
+                };
+                if !harnesses::supports_accounts(canonical) {
+                    return Err(anyhow::Error::new(
+                        Coded::new(
+                            Code::ConfigInvalid,
+                            format!(
+                                "harnesses.{name}: '{canonical}' does not support multiple profiles via config_dir"
+                            ),
+                        )
+                        .with("harness", name)
+                        .with("agent", canonical),
+                    ));
                 }
-                if let Some(targets) = &server.targets {
-                    self.validate_declared_targets(
-                        targets,
-                        &format!("mcp.servers.{name}.targets"),
-                    )?;
+                declared_targets.insert(name.to_string());
+            } else {
+                // Built-in harness.
+                let Some(canonical) = harnesses::canonical_name(name) else {
+                    return Err(anyhow::Error::new(
+                        Coded::new(
+                            Code::HarnessNotFound,
+                            format!(
+                                "unknown harness '{name}' (if this is an extra profile, set `agent` and `config_dir`)"
+                            ),
+                        )
+                        .with("harness", name),
+                    ));
+                };
+                if let Some(prev) = seen_canonical_builtins.insert(canonical, name.to_string()) {
+                    return Err(anyhow::Error::new(
+                        Coded::new(
+                            Code::ConfigInvalid,
+                            format!(
+                                "duplicate built-in harness '{canonical}' declared as both '{prev}' and '{name}'"
+                            ),
+                        )
+                        .with("harness", canonical),
+                    ));
                 }
-                self.validate_declared_targets(
-                    &server.exclude_targets,
-                    &format!("mcp.servers.{name}.exclude_targets"),
-                )?;
-                for opt_harness in server.options.keys() {
-                    if harnesses::find(opt_harness).is_none() {
-                        return Err(config_invalid(format!(
-                            "mcp.servers.{name}.options.{opt_harness}: unknown harness"
-                        )));
-                    }
-                }
+                declared_targets.insert(name.to_string());
+                declared_targets.insert(canonical.to_string());
             }
+        }
+
+        for (name, server) in &self.mcp {
+            validate_mcp_server(name, server, &declared_targets)?;
         }
 
         for (name, bundle) in &self.bundles {
-            validate_identifier(name, "bundles")?;
             if bundle.source.trim().is_empty() {
-                return Err(config_invalid(format!(
-                    "bundles.{name}.source: cannot be empty"
-                )));
+                return Err(anyhow::Error::new(
+                    Coded::new(
+                        Code::ConfigInvalid,
+                        format!("bundles.{name}.source must not be empty"),
+                    )
+                    .with("bundle", name.as_str()),
+                ));
             }
-            if let Some(plugin) = &bundle.plugin {
-                validate_identifier(plugin, &format!("bundles.{name}.plugin"))?;
-            }
-            if let Some(into) = &bundle.into {
-                validate_relative_subpath(into, &format!("bundles.{name}.into"))?;
-            }
-            if let Some(skills) = &bundle.skills
-                && skills.include.is_some()
-                && skills.exclude.is_some()
-            {
-                return Err(config_invalid(format!(
-                    "bundles.{name}.skills: include and exclude are mutually exclusive"
-                )));
-            }
-            if let Some(mcp) = &bundle.mcp {
-                if mcp.include.is_some() && mcp.exclude.is_some() {
-                    return Err(config_invalid(format!(
-                        "bundles.{name}.mcp: include and exclude are mutually exclusive"
-                    )));
+            validate_bundle_selection(
+                name,
+                "skills",
+                &bundle.skills,
+                "exclude_skills",
+                &bundle.exclude_skills,
+            )?;
+            validate_bundle_selection(
+                name,
+                "mcp",
+                &bundle.mcp,
+                "exclude_mcp",
+                &bundle.exclude_mcp,
+            )?;
+            validate_target_filters(
+                &format!("bundles.{name}"),
+                bundle.targets.as_deref(),
+                &bundle.exclude_targets,
+                &declared_targets,
+            )?;
+            for (srv_name, ov) in &bundle.overrides {
+                if !bundle.selects_mcp(srv_name) {
+                    return Err(anyhow::Error::new(
+                        Coded::new(
+                            Code::ConfigInvalid,
+                            format!(
+                                "bundles.{name}.overrides.{srv_name}: server '{srv_name}' is not selected by bundles.{name}.mcp"
+                            ),
+                        )
+                        .with("bundle", name.as_str())
+                        .with("server", srv_name.as_str()),
+                    ));
                 }
-                if mcp.targets.is_some() && !mcp.exclude_targets.is_empty() {
-                    return Err(config_invalid(format!(
-                        "bundles.{name}.mcp: targets and exclude_targets are mutually exclusive"
-                    )));
-                }
-                if let Some(targets) = &mcp.targets {
-                    self.validate_declared_targets(
-                        targets,
-                        &format!("bundles.{name}.mcp.targets"),
-                    )?;
-                }
-                self.validate_declared_targets(
-                    &mcp.exclude_targets,
-                    &format!("bundles.{name}.mcp.exclude_targets"),
+                validate_target_filters(
+                    &format!("bundles.{name}.overrides.{srv_name}"),
+                    ov.targets.as_deref(),
+                    &ov.exclude_targets,
+                    &declared_targets,
+                )?;
+                validate_pass_env_and_env(
+                    &format!("bundles.{name}.overrides.{srv_name}"),
+                    &ov.pass_env,
+                    &ov.env,
                 )?;
             }
         }
 
         Ok(())
     }
+}
 
-    fn validate_declared_targets(&self, targets: &[String], key: &str) -> anyhow::Result<()> {
-        for target in targets {
-            if self.canonical_declared_name(target).is_none() {
-                return Err(anyhow::Error::new(
-                    Coded::new(
-                        Code::HarnessNotFound,
-                        format!(
-                            "{key}: '{target}' is not declared under [harnesses]; add [harnesses.{target}] first"
-                        ),
-                    )
-                    .with("key", key)
-                    .with("target", target.as_str()),
-                ));
-            }
+fn validate_bundle_selection(
+    bundle_name: &str,
+    field: &str,
+    items: &[String],
+    exclude_field: &str,
+    excluded: &[String],
+) -> anyhow::Result<()> {
+    let has_star = items.iter().any(|s| s == "*");
+    if has_star && items.len() > 1 {
+        return Err(anyhow::Error::new(
+            Coded::new(
+                Code::ConfigInvalid,
+                format!(
+                    "bundles.{bundle_name}.{field}: \"*\" cannot be combined with explicit item names"
+                ),
+            )
+            .with("bundle", bundle_name),
+        ));
+    }
+    if !excluded.is_empty() && !has_star {
+        return Err(anyhow::Error::new(
+            Coded::new(
+                Code::ConfigInvalid,
+                format!("bundles.{bundle_name}.{exclude_field}: only valid when {field} = [\"*\"]"),
+            )
+            .with("bundle", bundle_name),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_pass_env_and_env(
+    ctx: &str,
+    pass_env: &[String],
+    env: &BTreeMap<String, EnvValue>,
+) -> anyhow::Result<()> {
+    for var in pass_env {
+        if var.trim().is_empty() {
+            return Err(anyhow::Error::new(Coded::new(
+                Code::ConfigInvalid,
+                format!("{ctx}.pass_env must not contain empty variable names"),
+            )));
         }
-        Ok(())
-    }
-}
-
-fn config_invalid(message: impl Into<String>) -> anyhow::Error {
-    anyhow::Error::new(Coded::new(Code::ConfigInvalid, message))
-}
-
-fn is_absolute_or_tilde(path: &str) -> bool {
-    path == "~"
-        || path.starts_with("~/")
-        || path.starts_with("~\\")
-        || Path::new(path).is_absolute()
-}
-
-fn validate_identifier(name: &str, scope: &str) -> anyhow::Result<()> {
-    let mut chars = name.chars();
-    let valid = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if !valid {
-        return Err(config_invalid(format!(
-            "{scope}.{name}: name must start with a letter or digit and contain only letters, digits, '.', '_' or '-'"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_server_name(name: &str) -> anyhow::Result<()> {
-    let mut chars = name.chars();
-    let valid = name.len() <= 128
-        && chars
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
-    if !valid {
-        return Err(config_invalid(format!(
-            "mcp.servers.{name}: invalid server name"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_relative_subpath(subpath: &str, key: &str) -> anyhow::Result<()> {
-    let path = Path::new(subpath);
-    if subpath.is_empty() || path.is_absolute() || subpath.starts_with('~') {
-        return Err(config_invalid(format!(
-            "{key}: must be a safe relative path"
-        )));
-    }
-    for component in path.components() {
-        match component {
-            std::path::Component::Normal(_) => {}
-            _ => {
-                return Err(config_invalid(format!(
-                    "{key}: cannot contain '.', '..' or root segments"
+        if let Some(existing) = env.get(var) {
+            let matches_same =
+                matches!(existing, EnvValue::FromEnv { from_env } if from_env == var);
+            if !matches_same {
+                return Err(anyhow::Error::new(Coded::new(
+                    Code::ConfigInvalid,
+                    format!(
+                        "{ctx}: '{var}' appears in both pass_env and env with a different value"
+                    ),
                 )));
             }
         }
     }
     Ok(())
+}
+
+fn validate_mcp_server(
+    name: &str,
+    server: &McpServerConfig,
+    declared_targets: &BTreeSet<String>,
+) -> anyhow::Result<()> {
+    let transport = match server.transport {
+        Some(t) => t,
+        None => {
+            if server.url.is_some() && server.command.is_none() {
+                McpTransport::StreamableHttp
+            } else {
+                McpTransport::Stdio
+            }
+        }
+    };
+
+    match transport {
+        McpTransport::Stdio => {
+            if server
+                .command
+                .as_deref()
+                .is_none_or(|c| c.trim().is_empty())
+            {
+                return Err(anyhow::Error::new(
+                    Coded::new(
+                        Code::ConfigInvalid,
+                        format!("mcp.{name}: stdio server requires a non-empty command"),
+                    )
+                    .with("server", name),
+                ));
+            }
+            if server.url.is_some() {
+                return Err(anyhow::Error::new(
+                    Coded::new(
+                        Code::ConfigInvalid,
+                        format!("mcp.{name}: stdio server cannot set url"),
+                    )
+                    .with("server", name),
+                ));
+            }
+        }
+        McpTransport::StreamableHttp => {
+            if server.url.as_deref().is_none_or(|u| u.trim().is_empty()) {
+                return Err(anyhow::Error::new(
+                    Coded::new(
+                        Code::ConfigInvalid,
+                        format!("mcp.{name}: streamable-http server requires a non-empty url"),
+                    )
+                    .with("server", name),
+                ));
+            }
+            if server.command.is_some() {
+                return Err(anyhow::Error::new(
+                    Coded::new(
+                        Code::ConfigInvalid,
+                        format!("mcp.{name}: streamable-http server cannot set command"),
+                    )
+                    .with("server", name),
+                ));
+            }
+        }
+    }
+
+    validate_pass_env_and_env(&format!("mcp.{name}"), &server.pass_env, &server.env)?;
+
+    validate_target_filters(
+        &format!("mcp.{name}"),
+        server.targets.as_deref(),
+        &server.exclude_targets,
+        declared_targets,
+    )?;
+
+    Ok(())
+}
+
+fn validate_target_filters(
+    context: &str,
+    targets: Option<&[String]>,
+    exclude_targets: &[String],
+    declared_targets: &BTreeSet<String>,
+) -> anyhow::Result<()> {
+    if targets.is_some() && !exclude_targets.is_empty() {
+        return Err(anyhow::Error::new(Coded::new(
+            Code::ConfigInvalid,
+            format!("{context}: specify either `targets` or `exclude_targets`, not both"),
+        )));
+    }
+    if let Some(list) = targets {
+        for target in list {
+            validate_target_reference(context, target, declared_targets)?;
+        }
+    }
+    for target in exclude_targets {
+        validate_target_reference(context, target, declared_targets)?;
+    }
+    Ok(())
+}
+
+fn validate_target_reference(
+    context: &str,
+    target: &str,
+    declared_targets: &BTreeSet<String>,
+) -> anyhow::Result<()> {
+    if declared_targets.contains(target) {
+        return Ok(());
+    }
+    if let Some(canonical) = harnesses::canonical_name(target)
+        && declared_targets.contains(canonical)
+    {
+        return Ok(());
+    }
+    Err(anyhow::Error::new(
+        Coded::new(
+            Code::HarnessNotFound,
+            format!("{context}: target '{target}' is not declared under [harnesses]"),
+        )
+        .with("target", target),
+    ))
+}
+
+fn resolve_include_path(raw: &str, base_dir: &Path, home: &Path) -> PathBuf {
+    let expanded = expand_home(raw, home);
+    if expanded.is_absolute() {
+        lexical_clean(&expanded)
+    } else {
+        lexical_clean(&base_dir.join(expanded))
+    }
+}
+
+/// Expands a scope path pattern supporting `*` wildcards in path segments.
+fn expand_scope_glob(pattern: &str, base_dir: &Path, home: &Path) -> Vec<PathBuf> {
+    let resolved = resolve_include_path(pattern, base_dir, home);
+    let raw_str = resolved.to_string_lossy();
+    if !raw_str.contains('*') {
+        return if resolved.is_file() {
+            vec![resolved]
+        } else {
+            Vec::new()
+        };
+    }
+
+    let components: Vec<std::path::Component<'_>> = resolved.components().collect();
+    let mut current = vec![PathBuf::new()];
+    for comp in components {
+        match comp {
+            std::path::Component::Prefix(p) => {
+                for base in &mut current {
+                    base.push(p.as_os_str());
+                }
+            }
+            std::path::Component::RootDir => {
+                for base in &mut current {
+                    base.push(std::path::MAIN_SEPARATOR_STR);
+                }
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                for base in &mut current {
+                    base.push("..");
+                }
+            }
+            std::path::Component::Normal(seg) => {
+                let seg_str = seg.to_string_lossy();
+                if seg_str.contains('*') {
+                    let mut next = Vec::new();
+                    for base in &current {
+                        let Ok(entries) = fs::read_dir(base) else {
+                            continue;
+                        };
+                        let mut matches = Vec::new();
+                        for entry in entries.flatten() {
+                            let name = entry.file_name();
+                            if wildcard_match(&seg_str, &name.to_string_lossy()) {
+                                matches.push(entry.path());
+                            }
+                        }
+                        matches.sort();
+                        next.extend(matches);
+                    }
+                    current = next;
+                } else {
+                    for base in &mut current {
+                        base.push(seg);
+                    }
+                }
+            }
+        }
+    }
+    current.into_iter().filter(|p| p.is_file()).collect()
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0, 0);
+    let (mut star_idx, mut match_idx) = (None, 0);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(s) = star_idx {
+            pi = s + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const SAMPLE_CONFIG: &str = r#"#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.1.0/schema/config.schema.json
+    #[test]
+    fn parses_v02_config_with_harness_registry_flat_mcp_pass_env_and_bundles() {
+        let cfg = Config::parse(
+            r#"#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.2.0/schema/config.schema.json
 
 [skills]
 source = "~/.agents/skills"
@@ -793,98 +1498,191 @@ follow_source_links = true
 [instructions]
 source = "~/.agents/AGENTS.md"
 
-[harnesses.claude]
-[harnesses.codex]
-[harnesses.opencode]
-[harnesses.antigravity]
-[harnesses.kiro]
-[harnesses.pi]
-[harnesses.omp]
-instructions = false
+[harnesses]
+claude = true
+codex = true
+opencode = true
+antigravity = { skills = true }
+kiro = true
+pi = true
+omp = { instructions = false }
+claude-work = { agent = "claude", config_dir = "~/.claude-work", skills = false, instructions = false }
 
-[harnesses.claude-work]
-agent = "claude"
-config_dir = "~/.claude-work"
-skills = false
-instructions = false
-
-[mcp.servers.docs]
-transport = "stdio"
+[mcp.docs]
 command = "npx"
 args = ["-y", "@example/docs-mcp@1.0.0"]
+pass_env = ["DOCS_API_KEY"]
 
-[bundles.starter]
-source = "https://github.com/example/agent-plugins.git"
-plugin = "starter"
+[mcp.remote]
+url = "https://mcp.example.com/v1"
+bearer_token_env = "REMOTE_TOKEN"
+exclude_targets = ["pi"]
 
-[bundles.starter.skills]
-include = ["code-review", "release-notes"]
-
-[bundles.starter.mcp]
-include = ["docs"]
-"#;
-
-    #[test]
-    fn parses_unified_harness_first_config() {
-        let cfg = Config::parse(SAMPLE_CONFIG).expect("sample config is valid");
-        assert_eq!(cfg.harnesses.len(), 8);
-        assert_eq!(cfg.harnesses["claude-work"].skills, Some(false));
-        assert!(!cfg.harnesses["omp"].instructions);
-        // MCP server defaults to all 8 declared MCP-enabled harnesses.
-        let srv = &cfg.mcp.as_ref().unwrap().servers["docs"];
-        assert_eq!(
-            cfg.effective_mcp_targets(srv.targets.as_deref(), &srv.exclude_targets)
-                .len(),
-            8
-        );
-        assert_eq!(
-            check_schema_header(SAMPLE_CONFIG, "0.1.0"),
-            SchemaHeaderStatus::Current
-        );
-    }
-
-    #[test]
-    fn rejects_profile_colliding_with_built_in_harness() {
-        let err = Config::parse(
-            r#"
-[harnesses.agy]
-agent = "claude"
-config_dir = "~/.claude-work"
-"#,
-        )
-        .unwrap_err();
-        assert_eq!(crate::classify(&err).0, Code::ConfigInvalid);
-    }
-
-    #[test]
-    fn rejects_bundle_with_both_include_and_exclude() {
-        let err = Config::parse(
-            r#"
-[bundles.demo]
+[bundles.team-pack]
 source = "owner/repo"
+rev = "v1.0.0"
+skills = ["*"]
+exclude_skills = ["experimental"]
+mcp = ["pack-srv"]
 
-[bundles.demo.skills]
-include = ["a"]
-exclude = []
+[bundles.team-pack.overrides.pack-srv]
+exclude_targets = ["claude-work"]
+pass_env = ["PACK_TOKEN"]
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(cfg.enabled_harnesses().len(), 8);
+        assert_eq!(
+            cfg.mcp["docs"].effective_env().get("DOCS_API_KEY"),
+            Some(&EnvValue::FromEnv {
+                from_env: "DOCS_API_KEY".into()
+            })
+        );
+        let remote_targets = cfg.effective_mcp_targets(
+            cfg.mcp["remote"].targets.as_deref(),
+            &cfg.mcp["remote"].exclude_targets,
+        );
+        assert!(!remote_targets.contains(&"pi".to_string()));
+        assert!(remote_targets.contains(&"claude-work".to_string()));
+        assert!(cfg.bundles["team-pack"].selects_skill("alpha"));
+        assert!(!cfg.bundles["team-pack"].selects_skill("experimental"));
+    }
+
+    #[test]
+    fn harness_visitor_preserves_deny_unknown_fields_error_message() {
+        let err = Config::parse(
+            r#"
+[harnesses]
+antigravity = { skils = true }
+"#,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("unknown field `skils`"),
+            "expected exact unknown-field diagnostic, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn layers_override_entries_and_scopes_enforce_isolation_and_no_collisions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let cfg_dir = home.join(".config/harsync");
+        let acme_dir = home.join("git-acme");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::create_dir_all(&acme_dir).unwrap();
+
+        let root_path = cfg_dir.join("config.toml");
+        fs::write(
+            &root_path,
+            r#"
+[include]
+layers = ["local.toml", "missing-layer.toml"]
+scopes = ["~/git-*/harsync.toml"]
+
+[skills]
+source = "~/.agents/skills"
+
+[harnesses]
+claude = true
+kiro = true
+
+[mcp.personal-docs]
+command = "npx"
+args = ["-y", "@example/docs@1.0.0"]
+"#,
+        )
+        .unwrap();
+
+        // Layer disables kiro cleanly.
+        fs::write(
+            cfg_dir.join("local.toml"),
+            r#"
+[harnesses]
+kiro = false
+"#,
+        )
+        .unwrap();
+
+        // Scope adds claude-acme and an untargeted client server.
+        fs::write(
+            acme_dir.join("harsync.toml"),
+            r#"
+[harnesses]
+claude-acme = { agent = "claude", config_dir = "~/.claude-acme" }
+
+[instructions]
+source = "~/git-acme/AGENTS.md"
+
+[mcp.acme-internal]
+command = "fob"
+args = ["exec", "acme-dev", "--", "uvx", "acme-mcp==1.0.0"]
+"#,
+        )
+        .unwrap();
+
+        let env = Env::isolated(home);
+        let (cfg, _) = Config::load_with_includes(&root_path, &env).unwrap();
+
+        assert!(cfg.harnesses.contains_key("claude"));
+        assert!(!cfg.harnesses.contains_key("kiro"));
+        assert!(cfg.harnesses.contains_key("claude-acme"));
+
+        // Scope rule: personal-docs stays on root harnesses; acme-internal stays on acme harnesses!
+        let personal_targets = cfg.effective_mcp_targets_in_scope(
+            cfg.mcp_scope("personal-docs"),
+            cfg.mcp["personal-docs"].targets.as_deref(),
+            &cfg.mcp["personal-docs"].exclude_targets,
+        );
+        assert_eq!(personal_targets, vec!["claude"]);
+
+        let acme_targets = cfg.effective_mcp_targets_in_scope(
+            cfg.mcp_scope("acme-internal"),
+            cfg.mcp["acme-internal"].targets.as_deref(),
+            &cfg.mcp["acme-internal"].exclude_targets,
+        );
+        assert_eq!(acme_targets, vec!["claude-acme"]);
+
+        // Scope collision is a hard error.
+        fs::write(
+            acme_dir.join("harsync.toml"),
+            r#"
+[harnesses]
+claude = true
+"#,
+        )
+        .unwrap();
+        let err = Config::load_with_includes(&root_path, &env).unwrap_err();
+        assert!(format!("{err:#}").contains("declared in both"));
+    }
+
+    #[test]
+    fn rejects_invalid_bundle_selection_and_dead_override() {
+        let err = Config::parse(
+            r#"
+[bundles.pack]
+source = "owner/repo"
+skills = ["a"]
+exclude_skills = ["b"]
 "#,
         )
         .unwrap_err();
         assert_eq!(crate::classify(&err).0, Code::ConfigInvalid);
-    }
 
-    #[test]
-    fn rejects_undeclared_harness_in_mcp_targets() {
-        let err = Config::parse(
+        let err2 = Config::parse(
             r#"
-[harnesses.claude]
+[bundles.pack]
+source = "owner/repo"
+mcp = ["srv-a"]
 
-[mcp.servers.docs]
-command = "demo"
-targets = ["codex"]
+[bundles.pack.overrides.srv-b]
+pass_env = ["TOKEN"]
 "#,
         )
         .unwrap_err();
-        assert_eq!(crate::classify(&err).0, Code::HarnessNotFound);
+        assert_eq!(crate::classify(&err2).0, Code::ConfigInvalid);
     }
 
     #[test]
@@ -892,82 +1690,46 @@ targets = ["codex"]
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("alice");
         let sibling = tmp.path().join("alice2");
-        let skills_abs = home.join(".agents").join("skills");
-        let instr_abs = home.join(".agents").join("AGENTS.md");
-        let work_abs = home.join(".claude-work");
-        let other_abs = sibling.join(".codex-other");
+        let skills_path = home.join(".agents/skills").display().to_string();
+        let profile_path = home.join(".claude-work").display().to_string();
+        let sibling_path = sibling.join("repo").display().to_string();
 
-        let toml_path = |p: &Path| p.to_string_lossy().replace('\\', "/");
-        let other_str = toml_path(&other_abs);
         let raw = format!(
-            "# Leading comment stays at the top\n\
-[skills]\n\
-source = \"{}\" # inline comment\n\n\
-[instructions]\n\
-source = \"{}\"\n\n\
-[harnesses.claude]\n\n\
-[harnesses.work]\n\
-agent = \"claude\"\n\
-config_dir = \"{}\"\n\n\
-[harnesses.other]\n\
-agent = \"codex\"\n\
-config_dir = \"{}\"\n",
-            toml_path(&skills_abs),
-            toml_path(&instr_abs),
-            toml_path(&work_abs),
-            other_str
+            "# Top comment\n\
+             [skills]\n\
+             source = {skills_path:?} # inline comment\n\n\
+             [harnesses.claude-work]\n\
+             agent = \"claude\"\n\
+             config_dir = {profile_path:?}\n\n\
+             [bundles.demo]\n\
+             source = {sibling_path:?}\n"
         );
         let folded = fold_document_home_paths(&raw, &home).unwrap();
-        assert!(folded.starts_with("# Leading comment stays at the top\n"));
-        assert!(folded.contains("source = \"~/.agents/skills\" # inline comment"));
-        assert!(folded.contains("source = \"~/.agents/AGENTS.md\""));
+        assert!(folded.contains("# Top comment"));
+        assert!(folded.contains("# inline comment"));
+        assert!(folded.contains("source = \"~/.agents/skills\""));
         assert!(folded.contains("config_dir = \"~/.claude-work\""));
-        assert!(folded.contains(&format!("config_dir = \"{other_str}\"")));
-        Config::parse(&folded).expect("folded document remains valid");
-    }
-
-    fn config_schema() -> String {
-        let mut settings = schemars::generate::SchemaSettings::draft07();
-        settings.inline_subschemas = false;
-        let generator = settings.into_generator();
-        let mut value = serde_json::to_value(generator.into_root_schema_for::<Config>()).unwrap();
-        refs_alone(&mut value);
-        let mut rendered = serde_json::to_string_pretty(&value).unwrap();
-        rendered.push('\n');
-        rendered
-    }
-
-    fn refs_alone(value: &mut serde_json::Value) {
-        use serde_json::{Value, json};
-        match value {
-            Value::Object(object) => {
-                if object.len() > 1
-                    && let Some(reference) = object.remove("$ref")
-                {
-                    object.insert("allOf".into(), json!([{ "$ref": reference }]));
-                }
-                object.values_mut().for_each(refs_alone);
-            }
-            Value::Array(items) => items.iter_mut().for_each(refs_alone),
-            _ => {}
-        }
+        assert!(folded.contains(&format!("source = {sibling_path:?}")));
     }
 
     #[test]
     fn the_published_schema_matches_the_config() {
+        let schema = schemars::generate::SchemaSettings::draft07()
+            .into_generator()
+            .into_root_schema_for::<Config>();
+        let rendered = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&schema).expect("serialize schema")
+        );
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schema/config.schema.json");
-        let schema = config_schema();
         if std::env::var_os("HARSYNC_WRITE_SCHEMA").is_some() {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).unwrap();
-            }
-            std::fs::write(&path, &schema).unwrap();
+            fs::write(&path, &rendered).expect("write schema/config.schema.json");
+            return;
         }
-        let published = std::fs::read_to_string(&path).unwrap_or_default();
-        assert!(
-            published.replace("\r\n", "\n") == schema,
-            "schema/config.schema.json is out of date; regenerate it with \
-             `HARSYNC_WRITE_SCHEMA=1 cargo test -p harsync-core --lib published_schema`"
+        let published = fs::read_to_string(&path).expect("read schema/config.schema.json");
+        assert_eq!(
+            published, rendered,
+            "schema/config.schema.json is out of date; regenerate with HARSYNC_WRITE_SCHEMA=1 cargo test -p harsync-core --lib published_schema"
         );
     }
 }
