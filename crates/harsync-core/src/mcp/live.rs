@@ -620,7 +620,7 @@ fn run_static_checks(
                         message: change
                             .reason
                             .clone()
-                            .unwrap_or_else(|| "not synced yet; run `harsync sync`".into()),
+                            .unwrap_or_else(|| "not synced yet; run `harsync apply`".into()),
                     });
                 }
                 McpChangeKind::Conflict => findings.push(CheckFinding {

@@ -63,12 +63,12 @@ fn init_tracing() {
 fn run(args: &Cli) -> anyhow::Result<ExitCode> {
     match &args.command {
         Command::Init { write, force } => cmd_init(args, *write, *force),
-        Command::Sync {
+        Command::Apply {
             dry_run,
             only,
             resolutions,
             force,
-        } => cmd_sync(args, *dry_run, *only, resolutions, *force),
+        } => cmd_apply(args, *dry_run, *only, resolutions, *force),
         Command::Diff { only } => cmd_diff(args, *only),
         Command::Status => cmd_status(args),
         Command::Doctor => cmd_doctor(args),
@@ -150,7 +150,7 @@ fn cmd_init(args: &Cli, write: bool, force: bool) -> anyhow::Result<ExitCode> {
                     starter.detected_harnesses.join(", ")
                 );
             }
-            println!("Next: review the file and run `harsync sync --dry-run`.");
+            println!("Next: review the file and run `harsync apply --dry-run`.");
         }
     } else if args.json {
         println!("{}", serde_json::to_string_pretty(&starter)?);
@@ -160,7 +160,7 @@ fn cmd_init(args: &Cli, write: bool, force: bool) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_sync(
+fn cmd_apply(
     args: &Cli,
     dry_run: bool,
     only: Option<Scope>,
@@ -189,7 +189,7 @@ fn cmd_sync(
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        let prefix = if report.dry_run { "Dry run" } else { "Synced" };
+        let prefix = if report.dry_run { "Dry run" } else { "Applied" };
         let mut lines = Vec::new();
         if let Some(s) = &report.skills {
             lines.push(format!(

@@ -6,7 +6,7 @@ All planning, validation, rendering, format-preserving editing, lockfile resolut
 
 ## 2. Single binary name (`harsync`)
 
-Unlike `omnifob` (`fob`), which is typed on every cloud command, harness syncing runs occasionally (`harsync sync`, `harsync diff`, `harsync doctor`). A single 7-letter name avoids `PATH` collisions and keeps release archives simple.
+Unlike `omnifob` (`fob`), which is typed on every cloud command, harness syncing runs occasionally (`harsync apply`, `harsync diff`, `harsync doctor`). A single 7-letter name avoids `PATH` collisions and keeps release archives simple.
 
 ## 3. Human-owned TOML schema with one union (`[harnesses]`)
 

@@ -17,7 +17,7 @@ Prefer read-only inspection commands before mutating native harness files:
 harsync config check
 harsync status
 harsync diff
-harsync sync --dry-run
+harsync apply --dry-run
 harsync doctor
 harsync mcp check --live
 ```

@@ -367,7 +367,7 @@ mcp = ["*"]
     assert!(lock_text.contains("[bundles.demo-pack.mcp.pack-srv]"));
 
     // 3. Dry-run sync leaves native targets untouched.
-    let dry = run(&["sync", "--dry-run", "--json"], &[]);
+    let dry = run(&["apply", "--dry-run", "--json"], &[]);
     assert!(
         dry.status.success(),
         "stderr: {}",
@@ -376,7 +376,7 @@ mcp = ["*"]
     assert!(!home.join(".claude/skills/my-skill").exists());
 
     // 4. Real sync links skills, instructions, and MCP configs across all harnesses + profile.
-    let sync = run(&["sync", "--json"], &[]);
+    let sync = run(&["apply", "--json"], &[]);
     assert!(
         sync.status.success(),
         "stderr: {}",
@@ -546,7 +546,7 @@ args = ["-c", "true"]
         .env("USERPROFILE", &home)
         .env("HARSYNC_CONFIG", &root_cfg)
         .env("HARSYNC_STATE_DIR", &state_dir)
-        .args(["sync", "--json"])
+        .args(["apply", "--json"])
         .output()
         .expect("run scoped sync");
     assert!(

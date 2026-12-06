@@ -107,7 +107,7 @@ pub fn run_doctor(
             severity: DoctorSeverity::Warning,
             area: "state".into(),
             target: None,
-            message: "incomplete MCP write journal (pending.json) present; next `harsync sync` will recover it".into(),
+            message: "incomplete MCP write journal (pending.json) present; next `harsync apply` will recover it".into(),
         });
     }
 
@@ -313,7 +313,7 @@ pub fn run_doctor(
                             area: "skills".into(),
                             target: Some(tp.target.clone()),
                             message: format!(
-                                "local conflict on skill '{name}': {reason} (use `harsync sync --force` to overwrite)"
+                                "local conflict on skill '{name}': {reason} (use `harsync apply --force` to overwrite)"
                             ),
                         });
                     }
@@ -327,7 +327,7 @@ pub fn run_doctor(
                     severity: DoctorSeverity::Info,
                     area: "skills".into(),
                     target: Some(tp.target.clone()),
-                    message: format!("{pending} skill change(s) pending; run `harsync sync`"),
+                    message: format!("{pending} skill change(s) pending; run `harsync apply`"),
                 });
             }
         }
@@ -372,7 +372,7 @@ pub fn run_doctor(
                         area: "instructions".into(),
                         target: Some(target.clone()),
                         message: format!(
-                            "instruction link drifted at {}; run `harsync sync` to back up and re-link",
+                            "instruction link drifted at {}; run `harsync apply` to back up and re-link",
                             target_path.display()
                         ),
                     });
@@ -383,7 +383,7 @@ pub fn run_doctor(
                         severity: DoctorSeverity::Info,
                         area: "instructions".into(),
                         target: Some(target.clone()),
-                        message: "global instructions not linked yet; run `harsync sync`".into(),
+                        message: "global instructions not linked yet; run `harsync apply`".into(),
                     });
                 }
                 InstructionAction::Restore { target, .. } => {
@@ -391,7 +391,7 @@ pub fn run_doctor(
                         severity: DoctorSeverity::Info,
                         area: "instructions".into(),
                         target: Some(target.clone()),
-                        message: "removed instruction target awaiting restore; run `harsync sync`"
+                        message: "removed instruction target awaiting restore; run `harsync apply`"
                             .into(),
                     });
                 }

@@ -62,8 +62,8 @@ Validate, preview, and apply:
 
 ```sh
 harsync config check
-harsync sync --dry-run
-harsync sync
+harsync apply --dry-run
+harsync apply
 harsync status
 harsync doctor
 ```
