@@ -121,3 +121,70 @@ targets = ["unknown-harness"]
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn config_check_reports_account_shadowing_and_env_overlap() {
+    let base = std::env::temp_dir().join(format!("harsync-env-test-{}", std::process::id()));
+    let home = base.join("home");
+    let alt = home.join(".claude-alt");
+    let stray = home.join(".claude-stray");
+    std::fs::create_dir_all(&alt).unwrap();
+    std::fs::create_dir_all(&stray).unwrap();
+
+    let cfg_path = base.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.1.0/schema/config.schema.json
+
+[accounts.claude-alt]
+agent = "claude"
+config_dir = "~/.claude-alt"
+skills = false
+instructions = false
+"#,
+    )
+    .unwrap();
+
+    // Declared account shadowing -> shadowed_by_account notice.
+    let shadowed = harsync_cmd()
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("CLAUDE_CONFIG_DIR", &alt)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "config",
+            "check",
+        ])
+        .output()
+        .expect("run shadowed config check");
+    assert!(
+        shadowed.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&shadowed.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&shadowed.stdout).unwrap();
+    assert_eq!(parsed["notices"][0]["kind"], "shadowed_by_account");
+    assert_eq!(parsed["notices"][0]["account"], "claude-alt");
+
+    // Undeclared directory -> undeclared_redirect notice.
+    let redirected = harsync_cmd()
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("CLAUDE_CONFIG_DIR", &stray)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "config",
+            "check",
+        ])
+        .output()
+        .expect("run redirected config check");
+    assert!(redirected.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&redirected.stdout).unwrap();
+    assert_eq!(parsed["notices"][0]["kind"], "undeclared_redirect");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
