@@ -1,8 +1,11 @@
 //! Portable MCP server rendering, format-preserving JSONC/TOML editors,
 //! canonical ownership hashing, and secret redaction.
 
+pub mod apply;
+pub mod backups;
 pub mod format_jsonc;
 pub mod format_toml;
+pub mod plan;
 pub mod redact;
 pub mod render;
 
