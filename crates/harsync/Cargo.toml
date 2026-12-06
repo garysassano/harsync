@@ -1,0 +1,48 @@
+[package]
+name = "harsync"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["command-line-utilities", "development-tools"]
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "4.6.10", features = ["derive"] }
+harsync-core = { version = "0.1.0", path = "../harsync-core" }
+serde.workspace = true
+serde_json.workspace = true
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[[bin]]
+name = "harsync"
+path = "src/bin/harsync.rs"
+
+# cargo binstall: the archives the release workflow publishes.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/harsync-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "harsync-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+# Linux releases are static musl builds only; binstall asks for the gnu target
+# on a glibc system, so point it at the musl archive.
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/harsync-v{ version }-x86_64-unknown-linux-musl{ archive-suffix }"
+bin-dir = "harsync-v{ version }-x86_64-unknown-linux-musl/{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/harsync-v{ version }-aarch64-unknown-linux-musl{ archive-suffix }"
+bin-dir = "harsync-v{ version }-aarch64-unknown-linux-musl/{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-fmt = "zip"

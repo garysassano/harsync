@@ -1,0 +1,28 @@
+# cargo-deny configuration: https://embarkstudios.github.io/cargo-deny/
+# The graph covers every target so platform-specific crates are checked too.
+
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Licenses compatible with shipping MIT-licensed binaries.
+allow = [
+  "Apache-2.0",
+  "MIT",
+  "Unicode-3.0",
+  "Unlicense",
+]
+confidence-threshold = 0.93
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

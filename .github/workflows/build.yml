@@ -1,0 +1,101 @@
+name: Build
+
+# Builds harsync for every release target and uploads one archive per target.
+# release.yml calls it to publish a tagged release, and ci.yml calls it so
+# every target is built before a tag is pushed.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Version in the archive names, such as v0.1.0
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin, cross: true }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+      - if: contains(matrix.target, 'musl')
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: false
+      - if: contains(matrix.target, 'musl')
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild@0.24.1
+          fallback: none
+      - name: Build
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          BUILD: ${{ contains(matrix.target, 'musl') && 'zigbuild' || 'build' }}
+        run: |
+          set -euo pipefail
+          cargo "$BUILD" --locked --release --bin harsync --target "$TARGET"
+      - name: Check the binary
+        if: ${{ !matrix.cross }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          dir="target/$TARGET/release"
+          ext=""
+          [[ "$TARGET" == *windows* ]] && ext=".exe"
+          "$dir/harsync$ext" --version
+          if [[ "$TARGET" == *musl* ]]; then
+            headers=$(readelf -l "$dir/harsync")
+            if [[ "$headers" == *INTERP* ]]; then
+              echo "::error::$TARGET harsync is dynamically linked"
+              exit 1
+            fi
+          fi
+      - name: Package
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          name="harsync-${VERSION}-${TARGET}"
+          mkdir -p "dist/$name"
+          ext=""
+          [[ "$TARGET" == *windows* ]] && ext=".exe"
+          cp "target/$TARGET/release/harsync$ext" README.md LICENSE "dist/$name/"
+          cd dist
+          if [[ "$TARGET" == *windows* ]]; then
+            7z a -bd "$name.zip" "$name" >/dev/null
+          else
+            tar -czf "$name.tar.gz" "$name"
+          fi
+          rm -r "$name"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7

@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+description = "One desired state for every AI coding harness: sync skills, global instructions, MCP servers, accounts and bundles"
+license = "MIT"
+repository = "https://github.com/garysassano/harsync"
+readme = "README.md"
+keywords = ["ai", "agents", "mcp", "skills", "cli"]
+rust-version = "1.94.1"
+
+[workspace.dependencies]
+anyhow = "1.0.105"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "1.2.3"
+
+# Every crate opts in with `lints.workspace = true`. harsync-core also denies
+# printing (`clippy::print_stdout`, `clippy::print_stderr`) in its `lib.rs`:
+# a library returns what it has to say, so nothing it holds can reach a
+# terminal or a log by accident.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+# Debug builds: full debug info for the workspace's own crates, none for
+# dependencies, keeping `target/` and test binaries small.
+[profile.dev.package."*"]
+debug = false
+
+# Release binaries: thin LTO and one codegen unit make them smaller and a
+# little faster at the cost of a longer build; symbols are stripped.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
