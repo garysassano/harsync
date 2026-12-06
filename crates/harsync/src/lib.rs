@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use harsync_core::config::{self, SchemaHeaderStatus};
-use harsync_core::{Code, Coded, Config, harnesses};
+use harsync_core::{Code, Coded, Config, Env, EnvNotice, harnesses, resolve_targets};
 use serde::Serialize;
 
 use crate::cli::{Cli, Command, ConfigCommand};
@@ -71,11 +71,15 @@ struct ConfigCheckOutput {
     accounts: usize,
     mcp_servers: usize,
     bundles: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notices: Vec<EnvNotice>,
 }
 
 fn cmd_config_check(args: &Cli) -> anyhow::Result<()> {
-    let path = config::resolve_config_path(args.config.as_deref())?;
+    let env = Env::from_process()?;
+    let path = env.config_path(args.config.as_deref());
     let (cfg, raw) = Config::load(&path)?;
+    let resolution = resolve_targets(&cfg, &env)?;
     let header = config::check_schema_header(&raw, VERSION);
 
     let (schema_header, suggested_schema_header) = match header {
@@ -92,12 +96,41 @@ fn cmd_config_check(args: &Cli) -> anyhow::Result<()> {
         accounts: cfg.accounts.len(),
         mcp_servers: cfg.mcp.as_ref().map_or(0, |m| m.servers.len()),
         bundles: cfg.bundles.len(),
+        notices: resolution.notices,
     };
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&output)?);
     } else {
         println!("OK {}", output.path);
+        for notice in &output.notices {
+            match notice {
+                EnvNotice::ShadowedByAccount {
+                    env_var,
+                    agent,
+                    account,
+                    default_path,
+                } => {
+                    eprintln!(
+                        "note: {env_var} points at account '{account}'; '{agent}' continues syncing {}",
+                        default_path.display()
+                    );
+                }
+                EnvNotice::UndeclaredRedirect {
+                    env_var,
+                    agent,
+                    redirected_path,
+                    default_path,
+                    hint,
+                } => {
+                    eprintln!(
+                        "warning: {env_var} redirects '{agent}' to {} instead of {}; {hint}",
+                        redirected_path.display(),
+                        default_path.display()
+                    );
+                }
+            }
+        }
         if let Some(suggested) = &output.suggested_schema_header {
             eprintln!("hint: add or update the schema directive on line 1:\n  {suggested}");
         }

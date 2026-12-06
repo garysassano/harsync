@@ -8,9 +8,15 @@
 
 pub mod config;
 pub mod harnesses;
+pub mod paths;
+pub mod resolve;
+pub mod state;
 
 pub use config::Config;
 pub use harnesses::HarnessSpec;
+pub use paths::Env;
+pub use resolve::{EnvNotice, Resolution, ResolvedTarget, resolve_targets};
+pub use state::{State, StateStore};
 
 /// Stable machine-readable error codes for agents and scripts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

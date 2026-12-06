@@ -247,6 +247,72 @@ pub fn check_schema_header(raw: &str, version: &str) -> SchemaHeaderStatus {
     SchemaHeaderStatus::Missing { suggested }
 }
 
+/// Folds any path values under `home` back to `~/` inside a TOML document while
+/// preserving existing comments, formatting, and key ordering.
+pub fn fold_document_home_paths(raw: &str, home: &Path) -> anyhow::Result<String> {
+    let mut doc: toml_edit::DocumentMut = raw.parse().map_err(|err| {
+        anyhow::Error::new(Coded::wrap(
+            Code::ConfigInvalid,
+            "invalid TOML document",
+            anyhow::Error::new(err),
+        ))
+    })?;
+
+    fold_table_string(&mut doc, &["skills", "source"], home);
+    fold_table_string(&mut doc, &["instructions", "source"], home);
+
+    if let Some(accounts) = doc.get_mut("accounts").and_then(|i| i.as_table_like_mut()) {
+        for (_, item) in accounts.iter_mut() {
+            if let Some(table) = item.as_table_like_mut() {
+                fold_key_in_table(table, "config_dir", home);
+            }
+        }
+    }
+
+    if let Some(bundles) = doc.get_mut("bundles").and_then(|i| i.as_table_like_mut()) {
+        for (_, item) in bundles.iter_mut() {
+            if let Some(table) = item.as_table_like_mut() {
+                fold_key_in_table(table, "source", home);
+            }
+        }
+    }
+
+    Ok(doc.to_string())
+}
+
+fn fold_table_string(doc: &mut toml_edit::DocumentMut, path: &[&str], home: &Path) {
+    let Some((&leaf, parents)) = path.split_last() else {
+        return;
+    };
+    let mut current: &mut dyn toml_edit::TableLike = doc.as_table_mut();
+    for &key in parents {
+        let Some(next) = current.get_mut(key).and_then(|i| i.as_table_like_mut()) else {
+            return;
+        };
+        current = next;
+    }
+    fold_key_in_table(current, leaf, home);
+}
+
+fn fold_key_in_table(table: &mut dyn toml_edit::TableLike, key: &str, home: &Path) {
+    let Some(item) = table.get_mut(key) else {
+        return;
+    };
+    let Some(value) = item.as_value_mut() else {
+        return;
+    };
+    let Some(current) = value.as_str() else {
+        return;
+    };
+    let folded = crate::paths::fold_home_str(current, home);
+    if folded != current {
+        let decor = value.decor().clone();
+        let mut replacement = toml_edit::Value::from(folded);
+        *replacement.decor_mut() = decor;
+        *value = replacement;
+    }
+}
+
 /// Returns the default configuration file path (`~/.config/harsync/config.toml`
 /// or `$XDG_CONFIG_HOME/harsync/config.toml` when `$XDG_CONFIG_HOME` is absolute).
 pub fn default_config_path() -> anyhow::Result<PathBuf> {
@@ -646,6 +712,45 @@ targets = ["nonexistent"]
             Value::Array(items) => items.iter_mut().for_each(refs_alone),
             _ => {}
         }
+    }
+
+    #[test]
+    fn fold_document_home_paths_preserves_comments_and_folds_boundaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("alice");
+        let sibling = tmp.path().join("alice2");
+        let skills_abs = home.join(".agents").join("skills");
+        let instr_abs = home.join(".agents").join("AGENTS.md");
+        let alt_abs = home.join(".claude-alt");
+        let other_abs = sibling.join(".codex-other");
+
+        let toml_path = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        let other_str = toml_path(&other_abs);
+        let raw = format!(
+            "# Leading comment stays at the top\n\
+[skills]\n\
+source = \"{}\" # inline comment\n\
+targets = [\"claude\"]\n\n\
+[instructions]\n\
+source = \"{}\"\n\n\
+[accounts.alt]\n\
+agent = \"claude\"\n\
+config_dir = \"{}\"\n\n\
+[accounts.other]\n\
+agent = \"codex\"\n\
+config_dir = \"{}\"\n",
+            toml_path(&skills_abs),
+            toml_path(&instr_abs),
+            toml_path(&alt_abs),
+            other_str
+        );
+        let folded = fold_document_home_paths(&raw, &home).unwrap();
+        assert!(folded.starts_with("# Leading comment stays at the top\n"));
+        assert!(folded.contains("source = \"~/.agents/skills\" # inline comment"));
+        assert!(folded.contains("source = \"~/.agents/AGENTS.md\""));
+        assert!(folded.contains("config_dir = \"~/.claude-alt\""));
+        assert!(folded.contains(&format!("config_dir = \"{other_str}\"")));
+        Config::parse(&folded).expect("folded document remains valid");
     }
 
     #[test]
