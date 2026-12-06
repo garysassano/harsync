@@ -535,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "harsync"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -548,7 +548,7 @@ dependencies = [
 
 [[package]]
 name = "harsync-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "jiff",

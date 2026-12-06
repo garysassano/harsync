@@ -2,7 +2,7 @@
 name: harsync
 description: Sync skills, global instructions, MCP servers, profiles and plugin bundles across AI coding harnesses with `harsync`. Use when checking harness drift, validating `~/.config/harsync/config.toml`, inspecting MCP server sync or live tool health, or updating unpacked bundles and `harsync.lock`.
 metadata:
-  harsync-version: "0.2.0"
+  harsync-version: "0.3.0"
 ---
 
 # Syncing harnesses with harsync

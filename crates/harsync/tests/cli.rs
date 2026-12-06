@@ -68,7 +68,7 @@ fn config_check_validates_config_and_reports_structured_errors() {
     let ok_path = dir.join("ok.toml");
     std::fs::write(
         &ok_path,
-        r#"#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.2.0/schema/config.schema.json
+        r#"#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.3.0/schema/config.schema.json
 
 [skills]
 source = "~/.agents/skills"
@@ -136,7 +136,7 @@ fn config_check_reports_profile_shadowing_and_undeclared_redirect() {
     let cfg_path = base.join("config.toml");
     std::fs::write(
         &cfg_path,
-        r#"#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.2.0/schema/config.schema.json
+        r#"#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.3.0/schema/config.schema.json
 
 [harnesses.claude]
 [harnesses.claude-work]
@@ -296,7 +296,7 @@ fn end_to_end_sync_diff_status_doctor_export_backups_and_bundles() {
 
     let cfg_path = base.join("config.toml");
     let raw_config = format!(
-        r#"#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.2.0/schema/config.schema.json
+        r#"#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.3.0/schema/config.schema.json
 
 # User comment stays 100% human-owned across bundle updates
 [skills]
@@ -491,7 +491,7 @@ fn include_layers_and_scopes_isolate_client_resources_from_personal_harnesses() 
     let root_cfg = cfg_dir.join("config.toml");
     std::fs::write(
         &root_cfg,
-        r#"#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.2.0/schema/config.schema.json
+        r#"#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.3.0/schema/config.schema.json
 
 [include]
 layers = ["local.toml"]
