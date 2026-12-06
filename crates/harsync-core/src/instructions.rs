@@ -1,0 +1,747 @@
+//! Single-file global instructions syncing (e.g. `~/.agents/AGENTS.md` ->
+//! `~/.claude/CLAUDE.md`, `~/.kiro/steering/AGENTS.md`, etc.) with pre-attach
+//! origin backups, bounded drift backups, and clean restore on detach.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::Context;
+use serde::Serialize;
+
+use crate::config::Config;
+use crate::paths::{Env, expand_home, lexical_clean, same_path, sha256_hex};
+use crate::resolve::Resolution;
+use crate::state::{InstructionRecord, State, atomic_write_private};
+use crate::{Code, Coded};
+
+/// Maximum number of drift backups retained per instruction destination path.
+const MAX_DRIFT_BACKUPS: usize = 10;
+
+/// Planned action for one instruction target file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum InstructionAction {
+    /// Target is disabled (`instructions = false`) or unsupported by this harness.
+    Disabled {
+        /// Target name.
+        target: String,
+    },
+    /// Create a new symlink to `source_file` (target does not exist yet).
+    Link {
+        /// Target name.
+        target: String,
+        /// Destination file path.
+        target_path: PathBuf,
+    },
+    /// Symlink already points at `source_file`.
+    Unchanged {
+        /// Target name.
+        target: String,
+        /// Destination file path.
+        target_path: PathBuf,
+        /// True when already linked on disk but not yet recorded in `state.json`.
+        adopt: bool,
+    },
+    /// First attach over an existing file or foreign symlink: record pre-attach
+    /// origin backup, then replace with a symlink to `source_file`.
+    BackupAndLink {
+        /// Target name.
+        target: String,
+        /// Destination file path.
+        target_path: PathBuf,
+        /// Whether the existing entry is a symlink (vs regular file).
+        was_symlink: bool,
+    },
+    /// Target was already attached, then hand-replaced or repointed: record a
+    /// drift backup (keeping origin intact), then re-link to `source_file`.
+    DriftBackupAndLink {
+        /// Target name.
+        target: String,
+        /// Destination file path.
+        target_path: PathBuf,
+        /// Whether the drifted entry is a symlink (vs regular file).
+        was_symlink: bool,
+    },
+    /// Existing directory occupies the destination path; skipped with warning.
+    SkipDirectory {
+        /// Target name.
+        target: String,
+        /// Destination path occupied by a directory.
+        target_path: PathBuf,
+    },
+    /// Target was removed from `instructions.targets`: unlink and restore its
+    /// pre-attach origin state (saving any hand edits to `drift/` first).
+    Restore {
+        /// Target name.
+        target: String,
+        /// Destination file path.
+        target_path: PathBuf,
+    },
+}
+
+/// Complete read-only plan for global instructions syncing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InstructionsPlan {
+    /// Expanded source instruction file path.
+    pub source_file: PathBuf,
+    /// Planned actions in deterministic order.
+    pub actions: Vec<InstructionAction>,
+}
+
+impl InstructionsPlan {
+    /// Returns true if applying this plan will mutate any file or symlink.
+    pub fn has_changes(&self) -> bool {
+        self.actions.iter().any(|a| {
+            matches!(
+                a,
+                InstructionAction::Link { .. }
+                    | InstructionAction::BackupAndLink { .. }
+                    | InstructionAction::DriftBackupAndLink { .. }
+                    | InstructionAction::Restore { .. }
+            )
+        })
+    }
+}
+
+/// Summary of applying an [`InstructionsPlan`].
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct InstructionsApplyReport {
+    /// Newly linked targets.
+    pub linked: usize,
+    /// Targets backed up and linked (origin or drift).
+    pub replaced_with_backup: usize,
+    /// Targets restored after removal from config.
+    pub restored: usize,
+    /// Targets already in sync.
+    pub unchanged: usize,
+    /// Targets skipped (disabled or directory in the way).
+    pub skipped: usize,
+}
+
+/// Builds a pure read-only [`InstructionsPlan`] from config, resolution, state, and backups.
+pub fn plan_instructions(
+    config: &Config,
+    resolution: &Resolution,
+    state: &State,
+    backups_root: &Path,
+    env: &Env,
+) -> anyhow::Result<Option<InstructionsPlan>> {
+    let Some(instr_cfg) = &config.instructions else {
+        // If [instructions] was removed completely while state still owns links,
+        // plan Restore for every previously owned target.
+        if state.instructions.is_empty() {
+            return Ok(None);
+        }
+        let actions = state
+            .instructions
+            .iter()
+            .map(|(target, rec)| InstructionAction::Restore {
+                target: target.clone(),
+                target_path: PathBuf::from(&rec.target_path),
+            })
+            .collect();
+        return Ok(Some(InstructionsPlan {
+            source_file: PathBuf::new(),
+            actions,
+        }));
+    };
+
+    let source_file = lexical_clean(&expand_home(&instr_cfg.source, &env.home));
+    let meta = fs::metadata(&source_file).map_err(|err| {
+        anyhow::Error::new(
+            Coded::wrap(
+                Code::ConfigInvalid,
+                format!(
+                    "instructions source file unavailable: {}",
+                    source_file.display()
+                ),
+                err.into(),
+            )
+            .with("path", source_file.display().to_string()),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(anyhow::Error::new(
+            Coded::new(
+                Code::ConfigInvalid,
+                format!(
+                    "instructions source is not a file: {}",
+                    source_file.display()
+                ),
+            )
+            .with("path", source_file.display().to_string()),
+        ));
+    }
+
+    let mut actions = Vec::new();
+    let mut active_names = BTreeSet::new();
+
+    for target_name in &instr_cfg.targets {
+        let resolved = resolution.get(target_name).ok_or_else(|| {
+            Coded::new(
+                Code::HarnessNotFound,
+                format!("instructions.targets: unknown target '{target_name}'"),
+            )
+        })?;
+        active_names.insert(resolved.name.clone());
+
+        if !resolved.instructions_enabled {
+            actions.push(InstructionAction::Disabled {
+                target: resolved.name.clone(),
+            });
+            continue;
+        }
+        let Some(target_path) = &resolved.instructions_file else {
+            actions.push(InstructionAction::Disabled {
+                target: resolved.name.clone(),
+            });
+            continue;
+        };
+
+        let is_owned = state.instructions.contains_key(&resolved.name);
+        let has_origin = has_origin_record(backups_root, target_path);
+
+        let action = match fs::symlink_metadata(target_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => InstructionAction::Link {
+                target: resolved.name.clone(),
+                target_path: target_path.clone(),
+            },
+            Err(err) => {
+                return Err(err).with_context(|| format!("inspecting {}", target_path.display()));
+            }
+            Ok(lmeta) => {
+                if lmeta.file_type().is_dir() {
+                    InstructionAction::SkipDirectory {
+                        target: resolved.name.clone(),
+                        target_path: target_path.clone(),
+                    }
+                } else if lmeta.file_type().is_symlink() {
+                    if symlink_points_to(target_path, &source_file) && target_path.exists() {
+                        InstructionAction::Unchanged {
+                            target: resolved.name.clone(),
+                            target_path: target_path.clone(),
+                            adopt: !is_owned,
+                        }
+                    } else if is_owned || has_origin {
+                        InstructionAction::DriftBackupAndLink {
+                            target: resolved.name.clone(),
+                            target_path: target_path.clone(),
+                            was_symlink: true,
+                        }
+                    } else {
+                        InstructionAction::BackupAndLink {
+                            target: resolved.name.clone(),
+                            target_path: target_path.clone(),
+                            was_symlink: true,
+                        }
+                    }
+                } else if is_owned || has_origin {
+                    InstructionAction::DriftBackupAndLink {
+                        target: resolved.name.clone(),
+                        target_path: target_path.clone(),
+                        was_symlink: false,
+                    }
+                } else {
+                    InstructionAction::BackupAndLink {
+                        target: resolved.name.clone(),
+                        target_path: target_path.clone(),
+                        was_symlink: false,
+                    }
+                }
+            }
+        };
+
+        actions.push(action);
+    }
+
+    // Any previously owned target removed from config.instructions.targets gets cleanly restored.
+    for (owned_target, rec) in &state.instructions {
+        if !active_names.contains(owned_target) {
+            actions.push(InstructionAction::Restore {
+                target: owned_target.clone(),
+                target_path: PathBuf::from(&rec.target_path),
+            });
+        }
+    }
+
+    Ok(Some(InstructionsPlan {
+        source_file,
+        actions,
+    }))
+}
+
+/// Applies an [`InstructionsPlan`], updating `state.instructions` in memory.
+pub fn apply_instructions(
+    plan: &InstructionsPlan,
+    state: &mut State,
+    backups_root: &Path,
+) -> anyhow::Result<InstructionsApplyReport> {
+    let mut report = InstructionsApplyReport::default();
+
+    for action in &plan.actions {
+        match action {
+            InstructionAction::Disabled { .. } | InstructionAction::SkipDirectory { .. } => {
+                report.skipped += 1;
+            }
+            InstructionAction::Unchanged {
+                target,
+                target_path,
+                adopt,
+            } => {
+                if *adopt {
+                    state.instructions.insert(
+                        target.clone(),
+                        InstructionRecord {
+                            source_path: plan.source_file.display().to_string(),
+                            target_path: target_path.display().to_string(),
+                        },
+                    );
+                }
+                report.unchanged += 1;
+            }
+            InstructionAction::Link {
+                target,
+                target_path,
+            } => {
+                if !has_origin_record(backups_root, target_path) {
+                    record_origin_created(backups_root, target_path)?;
+                }
+                ensure_parent_dir(target_path)?;
+                create_file_symlink(&plan.source_file, target_path)?;
+                state.instructions.insert(
+                    target.clone(),
+                    InstructionRecord {
+                        source_path: plan.source_file.display().to_string(),
+                        target_path: target_path.display().to_string(),
+                    },
+                );
+                report.linked += 1;
+            }
+            InstructionAction::BackupAndLink {
+                target,
+                target_path,
+                was_symlink,
+            } => {
+                record_origin_existing(backups_root, target_path, *was_symlink)?;
+                remove_file_or_symlink(target_path)?;
+                ensure_parent_dir(target_path)?;
+                create_file_symlink(&plan.source_file, target_path)?;
+                state.instructions.insert(
+                    target.clone(),
+                    InstructionRecord {
+                        source_path: plan.source_file.display().to_string(),
+                        target_path: target_path.display().to_string(),
+                    },
+                );
+                report.replaced_with_backup += 1;
+            }
+            InstructionAction::DriftBackupAndLink {
+                target,
+                target_path,
+                was_symlink,
+            } => {
+                record_drift_backup(backups_root, target_path, *was_symlink)?;
+                remove_file_or_symlink(target_path)?;
+                ensure_parent_dir(target_path)?;
+                create_file_symlink(&plan.source_file, target_path)?;
+                state.instructions.insert(
+                    target.clone(),
+                    InstructionRecord {
+                        source_path: plan.source_file.display().to_string(),
+                        target_path: target_path.display().to_string(),
+                    },
+                );
+                report.replaced_with_backup += 1;
+            }
+            InstructionAction::Restore {
+                target,
+                target_path,
+            } => {
+                let expected_source = state
+                    .instructions
+                    .get(target)
+                    .map(|r| PathBuf::from(&r.source_path));
+                restore_target(backups_root, target_path, expected_source.as_deref())?;
+                state.instructions.remove(target);
+                report.restored += 1;
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+fn restore_target(
+    backups_root: &Path,
+    target_path: &Path,
+    expected_source: Option<&Path>,
+) -> anyhow::Result<()> {
+    let origin = read_origin_record(backups_root, target_path)?;
+
+    match fs::symlink_metadata(target_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("inspecting {}", target_path.display()));
+        }
+        Ok(lmeta) => {
+            let is_our_link = lmeta.file_type().is_symlink()
+                && expected_source.is_some_and(|src| symlink_points_to(target_path, src));
+            if is_our_link {
+                remove_file_or_symlink(target_path)?;
+            } else if origin.is_some() {
+                // Target was modified by hand while attached: save drift backup before restoring.
+                record_drift_backup(backups_root, target_path, lmeta.file_type().is_symlink())?;
+                remove_file_or_symlink(target_path)?;
+            } else {
+                // Unowned and no attach record: leave user's file untouched.
+                return Ok(());
+            }
+        }
+    }
+
+    if let Some(origin) = origin {
+        match origin {
+            OriginRecord::Created => {}
+            OriginRecord::RestoreFile(bytes) => {
+                ensure_parent_dir(target_path)?;
+                atomic_write_private(target_path, &bytes)?;
+            }
+            OriginRecord::RestoreLink(dest) => {
+                ensure_parent_dir(target_path)?;
+                create_file_symlink(&dest, target_path)?;
+            }
+        }
+        clear_origin_record(backups_root, target_path)?;
+    }
+
+    Ok(())
+}
+
+enum OriginRecord {
+    Created,
+    RestoreFile(Vec<u8>),
+    RestoreLink(PathBuf),
+}
+
+fn bucket_dir(backups_root: &Path, target_path: &Path) -> PathBuf {
+    let clean = lexical_clean(target_path);
+    let key = &sha256_hex(clean.to_string_lossy().as_bytes())[..16];
+    backups_root.join("instructions").join(key)
+}
+
+fn verify_or_init_bucket(backups_root: &Path, target_path: &Path) -> anyhow::Result<PathBuf> {
+    let dir = bucket_dir(backups_root, target_path);
+    let sentinel = dir.join("path");
+    let clean_str = lexical_clean(target_path).to_string_lossy().into_owned();
+    if sentinel.exists() {
+        let recorded = fs::read_to_string(&sentinel)
+            .with_context(|| format!("reading {}", sentinel.display()))?;
+        if recorded.trim() != clean_str {
+            return Err(anyhow::Error::new(Coded::new(
+                Code::Conflict,
+                format!(
+                    "backup bucket sentinel mismatch for {}",
+                    target_path.display()
+                ),
+            )));
+        }
+    } else {
+        atomic_write_private(&sentinel, clean_str.as_bytes())?;
+    }
+    Ok(dir)
+}
+
+fn has_origin_record(backups_root: &Path, target_path: &Path) -> bool {
+    let dir = bucket_dir(backups_root, target_path);
+    if !bucket_matches_path(&dir, target_path) {
+        return false;
+    }
+    dir.join("created").exists()
+        || dir.join("restore").exists()
+        || dir.join("restore-link").exists()
+}
+
+fn bucket_matches_path(dir: &Path, target_path: &Path) -> bool {
+    let Ok(recorded) = fs::read_to_string(dir.join("path")) else {
+        return false;
+    };
+    recorded.trim() == lexical_clean(target_path).to_string_lossy()
+}
+
+fn read_origin_record(
+    backups_root: &Path,
+    target_path: &Path,
+) -> anyhow::Result<Option<OriginRecord>> {
+    let dir = bucket_dir(backups_root, target_path);
+    if !bucket_matches_path(&dir, target_path) {
+        return Ok(None);
+    }
+    if dir.join("created").exists() {
+        return Ok(Some(OriginRecord::Created));
+    }
+    if dir.join("restore-link").exists() {
+        let dest = fs::read_to_string(dir.join("restore-link"))?;
+        return Ok(Some(OriginRecord::RestoreLink(PathBuf::from(dest.trim()))));
+    }
+    if dir.join("restore").exists() {
+        let bytes = fs::read(dir.join("restore"))?;
+        return Ok(Some(OriginRecord::RestoreFile(bytes)));
+    }
+    Ok(None)
+}
+
+fn clear_origin_record(backups_root: &Path, target_path: &Path) -> anyhow::Result<()> {
+    let dir = bucket_dir(backups_root, target_path);
+    for name in ["created", "restore", "restore-link"] {
+        let p = dir.join(name);
+        if p.exists() {
+            fs::remove_file(&p)?;
+        }
+    }
+    Ok(())
+}
+
+fn record_origin_created(backups_root: &Path, target_path: &Path) -> anyhow::Result<()> {
+    let dir = verify_or_init_bucket(backups_root, target_path)?;
+    clear_origin_record(backups_root, target_path)?;
+    atomic_write_private(&dir.join("created"), b"")
+}
+
+fn record_origin_existing(
+    backups_root: &Path,
+    target_path: &Path,
+    was_symlink: bool,
+) -> anyhow::Result<()> {
+    let dir = verify_or_init_bucket(backups_root, target_path)?;
+    clear_origin_record(backups_root, target_path)?;
+    if was_symlink {
+        let dest = fs::read_link(target_path)
+            .with_context(|| format!("reading symlink {}", target_path.display()))?;
+        atomic_write_private(&dir.join("restore-link"), dest.to_string_lossy().as_bytes())
+    } else {
+        let bytes =
+            fs::read(target_path).with_context(|| format!("reading {}", target_path.display()))?;
+        atomic_write_private(&dir.join("restore"), &bytes)
+    }
+}
+
+fn record_drift_backup(
+    backups_root: &Path,
+    target_path: &Path,
+    was_symlink: bool,
+) -> anyhow::Result<()> {
+    let dir = verify_or_init_bucket(backups_root, target_path)?;
+    let drift_dir = dir.join("drift");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dest_file = drift_dir.join(format!("{nanos:020}.bak"));
+
+    let payload = if was_symlink {
+        let dest = fs::read_link(target_path)
+            .with_context(|| format!("reading symlink {}", target_path.display()))?;
+        format!("symlink: {}\n", dest.display()).into_bytes()
+    } else {
+        fs::read(target_path).with_context(|| format!("reading {}", target_path.display()))?
+    };
+
+    atomic_write_private(&dest_file, &payload)?;
+    prune_drift_backups(&drift_dir)?;
+    Ok(())
+}
+
+fn prune_drift_backups(drift_dir: &Path) -> anyhow::Result<()> {
+    let mut files: Vec<PathBuf> = fs::read_dir(drift_dir)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "bak"))
+        .collect();
+    files.sort();
+    while files.len() > MAX_DRIFT_BACKUPS {
+        let oldest = files.remove(0);
+        let _ = fs::remove_file(oldest);
+    }
+    Ok(())
+}
+
+fn symlink_points_to(link_path: &Path, expected_source: &Path) -> bool {
+    let Ok(raw) = fs::read_link(link_path) else {
+        return false;
+    };
+    let resolved = if raw.is_absolute() {
+        raw
+    } else {
+        match link_path.parent() {
+            Some(parent) => parent.join(raw),
+            None => raw,
+        }
+    };
+    same_path(&resolved, expected_source)
+}
+
+fn ensure_parent_dir(path: &Path) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating parent directory {}", parent.display()))?;
+    }
+    Ok(())
+}
+
+fn create_file_symlink(source: &Path, link: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(source, link).with_context(|| {
+            format!(
+                "creating symlink {} -> {}",
+                link.display(),
+                source.display()
+            )
+        })
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(source, link).with_context(|| {
+            format!(
+                "creating file symlink {} -> {}",
+                link.display(),
+                source.display()
+            )
+        })
+    }
+}
+
+fn remove_file_or_symlink(path: &Path) -> anyhow::Result<()> {
+    fs::remove_file(path).with_context(|| format!("removing {}", path.display()))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::resolve::resolve_targets;
+
+    #[test]
+    fn links_global_instructions_backs_up_origin_preserves_drift_and_restores() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let backups = tmp.path().join("backups");
+        let agents_md = home.join(".agents").join("AGENTS.md");
+        fs::create_dir_all(agents_md.parent().unwrap()).unwrap();
+        fs::write(&agents_md, "# Global rules\n").unwrap();
+
+        // Pre-existing user file at ~/.claude/CLAUDE.md and foreign symlink at ~/.codex/AGENTS.md.
+        let claude_md = home.join(".claude").join("CLAUDE.md");
+        fs::create_dir_all(claude_md.parent().unwrap()).unwrap();
+        fs::write(&claude_md, "# Pre-existing Claude rules\n").unwrap();
+
+        let foreign = home.join("other-rules.md");
+        fs::write(&foreign, "# Foreign\n").unwrap();
+        let codex_md = home.join(".codex").join("AGENTS.md");
+        fs::create_dir_all(codex_md.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&foreign, &codex_md).unwrap();
+
+        let cfg = Config::parse(
+            r#"
+[instructions]
+source = "~/.agents/AGENTS.md"
+targets = ["claude", "codex", "kiro"]
+"#,
+        )
+        .unwrap();
+        let env = Env::isolated(&home);
+        let res = resolve_targets(&cfg, &env).unwrap();
+        let mut state = State::default();
+
+        // Initial attach backs up claude file & codex foreign symlink, creates kiro link.
+        let plan = plan_instructions(&cfg, &res, &state, &backups, &env)
+            .unwrap()
+            .unwrap();
+        let rep = apply_instructions(&plan, &mut state, &backups).unwrap();
+        assert_eq!(rep.linked, 1);
+        assert_eq!(rep.replaced_with_backup, 2);
+        assert!(claude_md.is_symlink());
+        assert!(codex_md.is_symlink());
+        assert!(home.join(".kiro/steering/AGENTS.md").is_symlink());
+
+        // User hand-replaces ~/.claude/CLAUDE.md -> goes to drift/, NOT overwriting origin!
+        fs::remove_file(&claude_md).unwrap();
+        fs::write(&claude_md, "# Hand-edited drift\n").unwrap();
+        let plan2 = plan_instructions(&cfg, &res, &state, &backups, &env)
+            .unwrap()
+            .unwrap();
+        assert!(plan2
+            .actions
+            .iter()
+            .any(|a| matches!(a, InstructionAction::DriftBackupAndLink { target, .. } if target == "claude")));
+        apply_instructions(&plan2, &mut state, &backups).unwrap();
+        assert!(claude_md.is_symlink());
+
+        // Remove all three targets -> claude restores original file, codex restores foreign link, kiro is deleted!
+        let cfg_empty = Config::parse(
+            r#"
+[instructions]
+source = "~/.agents/AGENTS.md"
+targets = []
+"#,
+        )
+        .unwrap();
+        let plan3 = plan_instructions(&cfg_empty, &res, &state, &backups, &env)
+            .unwrap()
+            .unwrap();
+        let rep3 = apply_instructions(&plan3, &mut state, &backups).unwrap();
+        assert_eq!(rep3.restored, 3);
+        assert!(!claude_md.is_symlink());
+        assert_eq!(
+            fs::read_to_string(&claude_md).unwrap(),
+            "# Pre-existing Claude rules\n"
+        );
+        assert!(codex_md.is_symlink());
+        assert_eq!(fs::read_link(&codex_md).unwrap(), foreign);
+        assert!(!home.join(".kiro/steering/AGENTS.md").exists());
+    }
+
+    #[test]
+    fn skips_directory_in_the_way_and_honors_account_instructions_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let backups = tmp.path().join("backups");
+        let agents_md = home.join(".agents").join("AGENTS.md");
+        fs::create_dir_all(agents_md.parent().unwrap()).unwrap();
+        fs::write(&agents_md, "# Global\n").unwrap();
+
+        // Directory blocking ~/.pi/agent/AGENTS.md
+        fs::create_dir_all(home.join(".pi/agent/AGENTS.md")).unwrap();
+
+        let cfg = Config::parse(
+            r#"
+[instructions]
+source = "~/.agents/AGENTS.md"
+targets = ["pi", "claude-alt"]
+
+[accounts.claude-alt]
+agent = "claude"
+config_dir = "~/.claude-alt"
+instructions = false
+"#,
+        )
+        .unwrap();
+        let env = Env::isolated(&home);
+        let res = resolve_targets(&cfg, &env).unwrap();
+        let mut state = State::default();
+
+        let plan = plan_instructions(&cfg, &res, &state, &backups, &env)
+            .unwrap()
+            .unwrap();
+        assert!(plan.actions.iter().any(
+            |a| matches!(a, InstructionAction::SkipDirectory { target, .. } if target == "pi")
+        ));
+        assert!(plan.actions.iter().any(
+            |a| matches!(a, InstructionAction::Disabled { target } if target == "claude-alt")
+        ));
+
+        let rep = apply_instructions(&plan, &mut state, &backups).unwrap();
+        assert_eq!(rep.skipped, 2);
+    }
+}

@@ -8,6 +8,7 @@
 
 pub mod config;
 pub mod harnesses;
+pub mod instructions;
 pub mod paths;
 pub mod resolve;
 pub mod skills;
