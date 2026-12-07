@@ -11,8 +11,8 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::Parser;
 use harsync_core::bundles::{
-    BundleCheckReport, BundleItemAction, BundleItemReport, discover_source, remove_bundle,
-    sync_bundle,
+    BundleCheckReport, BundleItemAction, BundleItemReport, discover_source, prune_removed_bundles,
+    remove_bundle, sync_bundle,
 };
 use harsync_core::config::{self, SchemaHeaderStatus};
 use harsync_core::doctor::{DoctorSeverity, run_doctor};
@@ -98,6 +98,7 @@ fn run(args: &Cli) -> anyhow::Result<ExitCode> {
                 names,
             } => cmd_bundle_update(args, *dry_run, *force, names),
             BundleCommand::Remove { force, name } => cmd_bundle_remove(args, *force, name),
+            BundleCommand::Prune { dry_run, force } => cmd_bundle_prune(args, *dry_run, *force),
         },
         Command::Config {
             command: ConfigCommand::Check,
@@ -886,6 +887,45 @@ fn cmd_bundle_update(
                     rep.new_mcps.join(", ")
                 );
             }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_bundle_prune(args: &Cli, dry_run: bool, force: bool) -> anyhow::Result<ExitCode> {
+    let env = Env::from_process()?;
+    let path = env.config_path(args.config.as_deref());
+    let (cfg, _) = Config::load_with_includes(&path, &env)?;
+    let store = StateStore::new(env.state_dir());
+
+    let mut locks = LockfileSet::load_for_config(&cfg)?;
+    let reports = if dry_run {
+        let mut state = store.load_readonly()?;
+        prune_removed_bundles(&cfg, &mut locks, &mut state, &env, true, force)?
+    } else {
+        let lock = store.try_lock()?;
+        let mut state = store.recover_and_load(&lock)?;
+        let reports = prune_removed_bundles(&cfg, &mut locks, &mut state, &env, false, force)?;
+        locks.save_all()?;
+        store.save_state(&lock, &state)?;
+        reports
+    };
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&reports)?);
+    } else if reports.is_empty() {
+        println!("No orphaned bundles to prune.");
+    } else {
+        for rep in &reports {
+            println!(
+                "Pruned bundle '{}'{}",
+                rep.name,
+                if dry_run { " [dry-run]" } else { "" }
+            );
+            print_bundle_items(&rep.items);
+        }
+        if !dry_run {
+            eprintln!("note: run `harsync apply` to prune any dangling skill links or MCP entries");
         }
     }
     Ok(ExitCode::SUCCESS)

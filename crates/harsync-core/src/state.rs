@@ -110,6 +110,10 @@ pub struct InstructionRecord {
 pub struct McpOwnershipRecord {
     /// Target name (built-in harness or account name).
     pub target: String,
+    /// Canonical built-in agent format (e.g. `"claude"`), recorded so removed
+    /// custom profiles can still be pruned cleanly.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent: String,
     /// Absolute path to the native MCP config file.
     pub path: String,
     /// Server name inside the native MCP file.
@@ -559,6 +563,7 @@ mod tests {
             key.clone(),
             McpOwnershipRecord {
                 target: "claude".into(),
+                agent: "claude".into(),
                 path: native_file.display().to_string(),
                 name: "docs".into(),
                 hash: "deadbeef".into(),

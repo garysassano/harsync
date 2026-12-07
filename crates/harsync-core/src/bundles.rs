@@ -600,38 +600,185 @@ pub fn remove_bundle(
     env: &Env,
     force: bool,
 ) -> anyhow::Result<Vec<BundleItemReport>> {
+    remove_bundle_inner(name, config, locks, state, env, false, force)
+}
+
+/// Plans (and removes when `!dry_run`) any bundles still present in `state` or
+/// `locks` that are no longer declared in their owning config file.
+///
+/// Lockfile orphans are pruned strictly from the lockfile that no longer
+/// declares them, so an active bundle of the same name in another scope's
+/// lockfile is never touched.
+pub fn prune_removed_bundles(
+    config: &Config,
+    locks: &mut LockfileSet,
+    state: &mut State,
+    env: &Env,
+    dry_run: bool,
+    force: bool,
+) -> anyhow::Result<Vec<BundleCheckReport>> {
+    let lock_orphans = locks.orphan_bundles(config);
+    let mut reports = Vec::new();
+    let mut handled_state_names: BTreeSet<String> = BTreeSet::new();
+
+    for (lock_path, name) in lock_orphans {
+        let is_active_elsewhere = config.bundles.contains_key(&name);
+        let locked_entry = locks
+            .files
+            .get(&lock_path)
+            .and_then(|lf| lf.bundles.get(&name))
+            .cloned();
+        let commit = locked_entry
+            .as_ref()
+            .map(|l| l.commit.clone())
+            .unwrap_or_default();
+        let version = locked_entry
+            .as_ref()
+            .map(|l| l.version.clone())
+            .unwrap_or_default();
+
+        if is_active_elsewhere {
+            // Stale lockfile entry in a different lockfile while another scope
+            // actively declares a bundle of the same name: clean ONLY the stale
+            // lockfile entry without touching the active scope's unpacked skills
+            // or state record.
+            let mut items = Vec::new();
+            if let Some(locked) = &locked_entry {
+                for rel_path in locked.skills.keys() {
+                    items.push(BundleItemReport {
+                        kind: "skill",
+                        name: rel_path.clone(),
+                        action: BundleItemAction::Remove,
+                        detail: Some(format!("stale lockfile entry in {}", lock_path.display())),
+                    });
+                }
+                for mcp_name in locked.mcp.keys() {
+                    items.push(BundleItemReport {
+                        kind: "mcp",
+                        name: mcp_name.clone(),
+                        action: BundleItemAction::Remove,
+                        detail: Some(format!("stale lockfile entry in {}", lock_path.display())),
+                    });
+                }
+            }
+            if !dry_run {
+                locks.remove_bundle_at(&lock_path, &name);
+            }
+            reports.push(BundleCheckReport {
+                name,
+                commit,
+                version,
+                skipped_fetch: false,
+                items,
+                new_skills: Vec::new(),
+                new_mcps: Vec::new(),
+            });
+        } else {
+            handled_state_names.insert(name.clone());
+            let items = remove_bundle_inner(&name, config, locks, state, env, dry_run, force)?;
+            reports.push(BundleCheckReport {
+                name,
+                commit,
+                version,
+                skipped_fetch: false,
+                items,
+                new_skills: Vec::new(),
+                new_mcps: Vec::new(),
+            });
+        }
+    }
+
+    let remaining_state_orphans: Vec<String> = state
+        .bundles
+        .keys()
+        .filter(|name| {
+            !config.bundles.contains_key(name.as_str())
+                && !handled_state_names.contains(name.as_str())
+        })
+        .cloned()
+        .collect();
+    for name in remaining_state_orphans {
+        let commit = state
+            .bundles
+            .get(&name)
+            .map(|r| r.commit.clone())
+            .unwrap_or_default();
+        let version = state
+            .bundles
+            .get(&name)
+            .map(|r| r.version.clone())
+            .unwrap_or_default();
+        let items = remove_bundle_inner(&name, config, locks, state, env, dry_run, force)?;
+        reports.push(BundleCheckReport {
+            name,
+            commit,
+            version,
+            skipped_fetch: false,
+            items,
+            new_skills: Vec::new(),
+            new_mcps: Vec::new(),
+        });
+    }
+
+    Ok(reports)
+}
+
+fn remove_bundle_inner(
+    name: &str,
+    config: &Config,
+    locks: &mut LockfileSet,
+    state: &mut State,
+    env: &Env,
+    dry_run: bool,
+    force: bool,
+) -> anyhow::Result<Vec<BundleItemReport>> {
     let mut items = Vec::new();
     let scope_id = config.bundle_scope(name);
-    let skills_root = config
-        .skills_for_scope(scope_id)
-        .map(|s| expand_home(&s.source, &env.home));
+    let mut candidate_roots: Vec<PathBuf> = Vec::new();
+    if let Some(s) = config.skills_for_scope(scope_id) {
+        candidate_roots.push(expand_home(&s.source, &env.home));
+    }
+    for s in config.provenance.scope_skills.values() {
+        let p = expand_home(&s.source, &env.home);
+        if !candidate_roots.contains(&p) {
+            candidate_roots.push(p);
+        }
+    }
 
-    if let Some(prev) = state.bundles.get(name).cloned()
-        && let Some(root) = &skills_root
-    {
-        for (rel_path, prev_h) in &prev.skills {
-            let dest = root.join(rel_path);
-            if !dest.exists() {
-                continue;
-            }
-            let cur_h = compute_dir_file_hashes(&dest)?;
-            if !file_hashes_equal(&cur_h, prev_h) && !force {
-                items.push(BundleItemReport {
-                    kind: "skill",
-                    name: rel_path.clone(),
-                    action: BundleItemAction::Modified,
-                    detail: Some("locally modified; detached and kept on disk".into()),
-                });
-            } else {
+    let skill_hashes: BTreeMap<String, BTreeMap<String, String>> = state
+        .bundles
+        .get(name)
+        .map(|r| r.skills.clone())
+        .or_else(|| locks.get_bundle(config, name).map(|l| l.skills.clone()))
+        .unwrap_or_default();
+
+    for (rel_path, prev_h) in &skill_hashes {
+        let Some((root, dest)) = candidate_roots
+            .iter()
+            .map(|r| (r, r.join(rel_path)))
+            .find(|(_, d)| d.exists())
+        else {
+            continue;
+        };
+        let cur_h = compute_dir_file_hashes(&dest)?;
+        if !file_hashes_equal(&cur_h, prev_h) && !force {
+            items.push(BundleItemReport {
+                kind: "skill",
+                name: rel_path.clone(),
+                action: BundleItemAction::Modified,
+                detail: Some("locally modified; detached and kept on disk".into()),
+            });
+        } else {
+            if !dry_run {
                 fs::remove_dir_all(&dest)?;
                 prune_empty_parents(dest.parent(), root);
-                items.push(BundleItemReport {
-                    kind: "skill",
-                    name: rel_path.clone(),
-                    action: BundleItemAction::Remove,
-                    detail: None,
-                });
             }
+            items.push(BundleItemReport {
+                kind: "skill",
+                name: rel_path.clone(),
+                action: BundleItemAction::Remove,
+                detail: None,
+            });
         }
     }
 
@@ -646,8 +793,10 @@ pub fn remove_bundle(
         }
     }
 
-    locks.remove_bundle(config, name);
-    state.bundles.remove(name);
+    if !dry_run {
+        locks.remove_bundle(config, name);
+        state.bundles.remove(name);
+    }
     Ok(items)
 }
 

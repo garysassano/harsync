@@ -302,9 +302,12 @@ pub fn plan_mcp_with_servers(
     }
 
     // 2. Partition existing ledger records into active (path resolves to a current
-    //    target) vs parked (home moved or account removed).
+    //    target), detached (harness disabled or removed from [harnesses] without an
+    //    env redirect, whose owned entries should be pruned cleanly), or parked
+    //    (home redirected by an undeclared env var, or unknown removed profile).
     let mut owned_by_target: BTreeMap<String, BTreeMap<String, McpOwnershipRecord>> =
         BTreeMap::new();
+    let mut detached_targets: BTreeMap<String, ResolvedTarget> = BTreeMap::new();
     let mut parked = Vec::new();
 
     for rec in state.mcp.values() {
@@ -313,6 +316,32 @@ pub fn plan_mcp_with_servers(
         if let Some(target) = matching_target {
             owned_by_target
                 .entry(target.name.clone())
+                .or_default()
+                .insert(rec.name.clone(), rec.clone());
+        } else if !resolution.targets.contains_key(&rec.target)
+            && resolution.undeclared_redirect(&rec.target).is_none()
+            && let Some(spec) = infer_detached_agent(rec, config)
+        {
+            detached_targets
+                .entry(rec.target.clone())
+                .or_insert_with(|| ResolvedTarget {
+                    name: rec.target.clone(),
+                    agent: spec.name.to_string(),
+                    scope_id: crate::config::ROOT_SCOPE.to_string(),
+                    is_profile: false,
+                    config_dir: None,
+                    skills_dir: PathBuf::new(),
+                    skills_enabled: false,
+                    skills_auto_scanned: false,
+                    scan_paths: Vec::new(),
+                    instructions_file: None,
+                    instructions_enabled: false,
+                    mcp_file: Some(rec_path.to_path_buf()),
+                    mcp_enabled: false,
+                    mcp_format: spec.mcp.map(|m| m.format),
+                });
+            owned_by_target
+                .entry(rec.target.clone())
                 .or_default()
                 .insert(rec.name.clone(), rec.clone());
         } else {
@@ -338,6 +367,7 @@ pub fn plan_mcp_with_servers(
     for target_name in all_targets {
         let target = resolution
             .get(&target_name)
+            .or_else(|| detached_targets.get(&target_name))
             .context("resolved target missing during MCP planning")?;
         let mcp_path = target
             .mcp_file
@@ -521,6 +551,7 @@ fn plan_single_entry(
                 entry_key.to_string(),
                 Some(McpOwnershipRecord {
                     target: target.name.clone(),
+                    agent: target.agent.clone(),
                     path: mcp_path.display().to_string(),
                     name: name.to_string(),
                     hash: want_hash,
@@ -563,6 +594,7 @@ fn plan_single_entry(
             entry_key.to_string(),
             Some(McpOwnershipRecord {
                 target: target.name.clone(),
+                agent: target.agent.clone(),
                 path: mcp_path.display().to_string(),
                 name: name.to_string(),
                 hash: want_hash,
@@ -619,12 +651,17 @@ fn plan_single_entry(
     if cur_hash == want_hash {
         let needs_rewrite = options_need_write || !prune_options.is_empty();
         if is_owned && !needs_rewrite {
-            // Refresh stored hash if it differed (converged after external pull/edit).
-            if owned.is_some_and(|r| r.hash != want_hash || r.option_hashes != want.option_hashes) {
+            // Refresh stored hash/agent if it differed (converged after external pull/edit).
+            if owned.is_some_and(|r| {
+                r.hash != want_hash
+                    || r.option_hashes != want.option_hashes
+                    || r.agent != target.agent
+            }) {
                 file_plan.next_ownership.insert(
                     entry_key.to_string(),
                     Some(McpOwnershipRecord {
                         target: target.name.clone(),
+                        agent: target.agent.clone(),
                         path: mcp_path.display().to_string(),
                         name: name.to_string(),
                         hash: want_hash,
@@ -650,6 +687,7 @@ fn plan_single_entry(
                 entry_key.to_string(),
                 Some(McpOwnershipRecord {
                     target: target.name.clone(),
+                    agent: target.agent.clone(),
                     path: mcp_path.display().to_string(),
                     name: name.to_string(),
                     hash: want_hash,
@@ -681,6 +719,7 @@ fn plan_single_entry(
             entry_key.to_string(),
             Some(McpOwnershipRecord {
                 target: target.name.clone(),
+                agent: target.agent.clone(),
                 path: mcp_path.display().to_string(),
                 name: name.to_string(),
                 hash: want_hash,
@@ -742,6 +781,7 @@ fn plan_single_entry(
         entry_key.to_string(),
         Some(McpOwnershipRecord {
             target: target.name.clone(),
+            agent: target.agent.clone(),
             path: mcp_path.display().to_string(),
             name: name.to_string(),
             hash: want_hash,
@@ -759,6 +799,26 @@ fn plan_single_entry(
         reason: None,
         migrates_legacy: false,
     }
+}
+
+fn infer_detached_agent(
+    rec: &McpOwnershipRecord,
+    config: &Config,
+) -> Option<&'static harnesses::HarnessSpec> {
+    if !rec.agent.is_empty()
+        && let Some(spec) = harnesses::find(&rec.agent)
+    {
+        return Some(spec);
+    }
+    if let Some(spec) = harnesses::find(&rec.target) {
+        return Some(spec);
+    }
+    config
+        .harnesses
+        .get(&rec.target)
+        .and_then(|entry| entry.as_config())
+        .and_then(|cfg| cfg.agent)
+        .and_then(|a| harnesses::find(&a))
 }
 
 fn find_target_for_mcp_path<'a>(

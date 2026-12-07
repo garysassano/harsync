@@ -459,6 +459,7 @@ fn restore_target(
             }
         }
         clear_origin_record(backups_root, target_path)?;
+        prune_empty_bucket(backups_root, target_path);
     }
 
     Ok(())
@@ -546,6 +547,17 @@ fn clear_origin_record(backups_root: &Path, target_path: &Path) -> anyhow::Resul
         }
     }
     Ok(())
+}
+
+fn prune_empty_bucket(backups_root: &Path, target_path: &Path) {
+    let dir = bucket_dir(backups_root, target_path);
+    if !dir.join("drift").exists() {
+        let sentinel = dir.join("path");
+        if sentinel.exists() {
+            let _ = fs::remove_file(&sentinel);
+        }
+        let _ = fs::remove_dir(&dir);
+    }
 }
 
 fn record_origin_created(backups_root: &Path, target_path: &Path) -> anyhow::Result<()> {
