@@ -155,7 +155,9 @@ pub struct LockfileSet {
 }
 
 impl LockfileSet {
-    /// Loads all lockfiles relevant to the bundles declared in `config`.
+    /// Loads all lockfiles relevant to `config`, including existing sibling
+    /// `harsync.lock` files for the root config, layers, and scopes so orphaned
+    /// bundles removed from `config.toml` are still discovered and cleaned up.
     pub fn load_for_config(config: &Config) -> anyhow::Result<Self> {
         let mut set = Self::default();
         for bundle_name in config.bundles.keys() {
@@ -165,15 +167,73 @@ impl LockfileSet {
                 e.insert(lock);
             }
         }
+
+        let mut candidate_configs: Vec<&Path> = Vec::new();
+        if !config.provenance.root_path.as_os_str().is_empty() {
+            candidate_configs.push(config.provenance.root_path.as_path());
+        }
+        for p in &config.provenance.loaded_layers {
+            candidate_configs.push(p.as_path());
+        }
+        for p in &config.provenance.loaded_scopes {
+            candidate_configs.push(p.as_path());
+        }
+        for cfg_file in candidate_configs {
+            let lock_path = Lockfile::path_for_config(cfg_file);
+            if !set.files.contains_key(&lock_path) && lock_path.exists() {
+                let lock = Lockfile::load(&lock_path)?;
+                set.files.insert(lock_path, lock);
+            }
+        }
         Ok(set)
     }
 
-    /// Returns the locked entry for `bundle_name`, if present.
+    /// Returns `(lockfile_path, bundle_name)` for every locked bundle entry that
+    /// is no longer declared by the config file owning that lockfile.
+    ///
+    /// A bundle declared in a different scope's config file is NOT considered an
+    /// orphan in that scope's lockfile, even if another lockfile holds a stale
+    /// entry with the same name.
+    pub fn orphan_bundles(&self, config: &Config) -> Vec<(PathBuf, String)> {
+        let mut out = Vec::new();
+        for (lock_path, lock) in &self.files {
+            for name in lock.bundles.keys() {
+                let active_path = active_lockfile_path_for_bundle(config, name);
+                if active_path.as_deref() != Some(lock_path.as_path()) {
+                    out.push((lock_path.clone(), name.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Removes a specific bundle entry from a single lockfile path in memory.
+    pub fn remove_bundle_at(&mut self, lock_path: &Path, bundle_name: &str) {
+        if let Some(lf) = self.files.get_mut(lock_path) {
+            lf.bundles.remove(bundle_name);
+        }
+    }
+
+    /// Returns the locked entry for `bundle_name` in its declaring lockfile, or
+    /// in an orphaned lockfile only when `bundle_name` is no longer declared in
+    /// `config.bundles`.
     pub fn get_bundle(&self, config: &Config, bundle_name: &str) -> Option<&LockedBundle> {
+        if config.bundles.contains_key(bundle_name) {
+            let lock_path = lockfile_path_for_bundle(config, bundle_name);
+            return self
+                .files
+                .get(&lock_path)
+                .and_then(|lf| lf.bundles.get(bundle_name));
+        }
         let lock_path = lockfile_path_for_bundle(config, bundle_name);
         self.files
             .get(&lock_path)
             .and_then(|lf| lf.bundles.get(bundle_name))
+            .or_else(|| {
+                self.files
+                    .values()
+                    .find_map(|lf| lf.bundles.get(bundle_name))
+            })
     }
 
     /// Inserts or updates a locked bundle entry in memory.
@@ -186,10 +246,17 @@ impl LockfileSet {
             .insert(bundle_name.to_string(), entry);
     }
 
-    /// Removes a bundle from its lockfile in memory.
+    /// Removes `bundle_name` from its declaring lockfile, or from orphaned
+    /// lockfiles only (never touching a lockfile whose config still declares
+    /// `bundle_name`).
     pub fn remove_bundle(&mut self, config: &Config, bundle_name: &str) {
-        let lock_path = lockfile_path_for_bundle(config, bundle_name);
-        if let Some(lf) = self.files.get_mut(&lock_path) {
+        if let Some(active_path) = active_lockfile_path_for_bundle(config, bundle_name) {
+            if let Some(lf) = self.files.get_mut(&active_path) {
+                lf.bundles.remove(bundle_name);
+            }
+            return;
+        }
+        for lf in self.files.values_mut() {
             lf.bundles.remove(bundle_name);
         }
     }
@@ -201,6 +268,15 @@ impl LockfileSet {
         }
         Ok(())
     }
+}
+
+/// Returns the `harsync.lock` path associated with `bundle_name` when declared
+/// in `config.bundles`, or `None` if no active config file declares it.
+pub fn active_lockfile_path_for_bundle(config: &Config, bundle_name: &str) -> Option<PathBuf> {
+    if !config.bundles.contains_key(bundle_name) {
+        return None;
+    }
+    Some(lockfile_path_for_bundle(config, bundle_name))
 }
 
 /// Returns the `harsync.lock` path associated with `bundle_name`.

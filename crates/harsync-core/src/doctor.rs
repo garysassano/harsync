@@ -519,6 +519,33 @@ pub fn run_doctor(
         }
     }
 
+    let mut reported_orphans: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    for (lock_path, orphan) in locks.orphan_bundles(&config) {
+        reported_orphans.insert(orphan.clone());
+        findings.push(DoctorFinding {
+            severity: DoctorSeverity::Warning,
+            area: "bundles".into(),
+            target: Some(orphan.clone()),
+            message: format!(
+                "stale bundle '{orphan}' in {} is not declared in its config; run `harsync bundle prune` to clean up leftovers",
+                lock_path.display()
+            ),
+        });
+    }
+    for orphan in state.bundles.keys().filter(|name| {
+        !config.bundles.contains_key(name.as_str()) && !reported_orphans.contains(name.as_str())
+    }) {
+        findings.push(DoctorFinding {
+            severity: DoctorSeverity::Warning,
+            area: "bundles".into(),
+            target: Some(orphan.clone()),
+            message: format!(
+                "bundle '{orphan}' is no longer declared in config.toml; run `harsync bundle prune` or `harsync bundle remove {orphan}` to clean up leftovers"
+            ),
+        });
+    }
+
     Ok(DoctorReport::from_findings(
         findings,
         loaded_layers,
