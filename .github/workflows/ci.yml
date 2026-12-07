@@ -13,8 +13,8 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
+  CARGO_BUILD_WARNINGS: deny
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
 
 jobs:
   check:
@@ -82,8 +82,6 @@ jobs:
           cache-key-suffix: docs
       - parallel:
           - name: Docs
-            env:
-              RUSTDOCFLAGS: -D warnings
             run: mbx doc --workspace --no-deps --locked
           - name: Package
             env:
