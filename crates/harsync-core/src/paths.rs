@@ -33,6 +33,8 @@ pub const TRACKED_ENV_VARS: &[&str] = &[
     "OPENCODE_DISABLE_CLAUDE_CODE",
     "OPENCODE_DISABLE_EXTERNAL_SKILLS",
     "PI_CODING_AGENT_DIR",
+    "DSH_HOME",
+    "DSH_AGENTS_HOME",
 ];
 
 impl Env {

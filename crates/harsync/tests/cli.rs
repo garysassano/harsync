@@ -27,6 +27,7 @@ const HOST_HOME_VARS: &[&str] = &[
     "CLINE_MCP_SETTINGS_PATH",
     "GLAB_CONFIG_DIR",
     "DSH_HOME",
+    "DSH_AGENTS_HOME",
     "CLAW_CONFIG_HOME",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
@@ -46,7 +47,7 @@ fn harsync_cmd() -> Command {
 }
 
 #[test]
-fn harnesses_json_lists_all_seven_built_ins() {
+fn harnesses_json_lists_all_eight_built_ins() {
     let out = harsync_cmd()
         .args(["harnesses", "--json"])
         .output()
@@ -58,7 +59,8 @@ fn harnesses_json_lists_all_seven_built_ins() {
     );
     let list: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON output");
     let arr = list.as_array().expect("JSON array");
-    assert_eq!(arr.len(), 7);
+    assert_eq!(arr.len(), 8);
+    assert!(arr.iter().any(|h| h["name"] == "dsh"));
 }
 
 #[test]

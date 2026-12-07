@@ -141,6 +141,17 @@ pub fn validate_server_for_client(
                 }
             }
         }
+        "dsh"
+            if name.is_empty()
+                || name.len() > 32
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
+        {
+            return Err(config_err(format!(
+                "mcp.{name}: DSH server names must be 1-32 ASCII alphanumeric, '_' or '-' characters"
+            )));
+        }
         _ => {}
     }
 
@@ -269,6 +280,25 @@ pub fn render_entry(
                 }
             }
         }
+        "dsh" => {
+            entry.insert("serverName".into(), Value::String(name.to_string()));
+            let uses_credentials = server.bearer_token_env.is_some()
+                || server
+                    .effective_env()
+                    .values()
+                    .chain(server.headers.values())
+                    .any(|v| matches!(v, EnvValue::FromEnv { .. }));
+            if is_stdio {
+                entry.insert("transport".into(), json!("stdio"));
+                insert_stdio_standard(&mut entry, server, "${credential:", "}");
+            } else {
+                entry.insert("transport".into(), json!("streamable-http"));
+                insert_http_standard(&mut entry, server, "url", "${credential:", "}");
+            }
+            if uses_credentials {
+                entry.insert("expandTemplates".into(), json!(true));
+            }
+        }
         other => {
             return Err(config_err(format!("unsupported MCP client '{other}'")));
         }
@@ -353,6 +383,9 @@ pub fn managed_entry(agent: &str, entry: &NativeEntry) -> NativeEntry {
             continue;
         }
         if k == "disabled" && v == &Value::Bool(false) {
+            continue;
+        }
+        if canonical == "dsh" && k == "expandTemplates" && v == &Value::Bool(false) {
             continue;
         }
         // Drop default transport types.
@@ -457,6 +490,16 @@ pub fn managed_field_set(canonical_agent: &str) -> BTreeSet<&'static str> {
         "pi" => &["command", "args", "env", "url", "headers", "enabled"],
         "omp" => &[
             "type", "command", "args", "env", "url", "headers", "enabled",
+        ],
+        "dsh" => &[
+            "transport",
+            "serverName",
+            "command",
+            "args",
+            "env",
+            "url",
+            "headers",
+            "expandTemplates",
         ],
         _ => &["type", "command", "args", "env", "url", "headers"],
     };
@@ -696,9 +739,16 @@ fn validate_option_value(
     Ok(())
 }
 
-/// Returns true if `s` is solely a native env-var reference (`${VAR}`, `{env:VAR}`, `$VAR`).
+/// Returns true if `s` is solely a native env-var reference (`${VAR}`,
+/// `${credential:VAR}`, `{env:VAR}`, `$VAR`).
 pub fn is_pure_env_ref(s: &str) -> bool {
     let trimmed = s.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("${credential:")
+        .and_then(|r| r.strip_suffix('}'))
+    {
+        return is_env_ident(inner);
+    }
     if let Some(inner) = trimmed.strip_prefix("${").and_then(|r| r.strip_suffix('}')) {
         return is_env_ident(inner);
     }
@@ -732,7 +782,7 @@ mod tests {
     use crate::Config;
 
     #[test]
-    fn renders_all_seven_harnesses_correctly() {
+    fn renders_all_eight_harnesses_correctly() {
         let cfg = Config::parse(
             r#"
 [harnesses.claude]
@@ -742,6 +792,7 @@ mod tests {
 [harnesses.kiro]
 [harnesses.pi]
 [harnesses.omp]
+[harnesses.dsh]
 
 [mcp.docs]
 transport = "stdio"
@@ -750,6 +801,9 @@ args = ["-y", "@example/docs-mcp@1.0.0"]
 
 [mcp.docs.options.opencode]
 protocol = "legacy"
+
+[mcp.docs.options.dsh]
+startupTimeoutMs = 15000
 "#,
         )
         .unwrap();
@@ -783,6 +837,14 @@ protocol = "legacy"
 
         let omp = render_entry("omp", "docs", srv).unwrap();
         assert_eq!(omp.entry["type"], json!("stdio"));
+
+        let dsh = render_entry("dsh", "docs", srv).unwrap();
+        assert_eq!(dsh.entry["serverName"], json!("docs"));
+        assert_eq!(dsh.entry["transport"], json!("stdio"));
+        assert_eq!(dsh.entry["command"], json!("npx"));
+        assert!(!dsh.entry.contains_key("expandTemplates"));
+        assert_eq!(dsh.entry["startupTimeoutMs"], json!(15000));
+        assert!(dsh.option_hashes.contains_key("startupTimeoutMs"));
     }
 
     #[test]
@@ -821,6 +883,19 @@ bearer_token_env = "API_TOKEN"
             opencode.entry["headers"]["Authorization"],
             json!("Bearer {env:API_TOKEN}")
         );
+
+        let dsh = render_entry("dsh", "remote", srv).unwrap();
+        assert_eq!(dsh.entry["serverName"], json!("remote"));
+        assert_eq!(dsh.entry["transport"], json!("streamable-http"));
+        assert_eq!(dsh.entry["expandTemplates"], json!(true));
+        assert_eq!(
+            dsh.entry["headers"]["Authorization"],
+            json!("Bearer ${credential:API_TOKEN}")
+        );
+
+        // DSH rejects server names outside [A-Za-z0-9_-]{1,32}.
+        assert!(render_entry("dsh", "bad.name", srv).is_err());
+        assert!(render_entry("dsh", &"a".repeat(33), srv).is_err());
 
         // Antigravity refuses env refs / bearer_token_env.
         assert!(render_entry("antigravity", "remote", srv).is_err());

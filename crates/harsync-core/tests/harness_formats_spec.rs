@@ -1,4 +1,4 @@
-//! Conformance tests for all seven built-in harness native config formats,
+//! Conformance tests for all eight built-in harness native config formats,
 //! comment/unmanaged-field preservation, OpenCode v1 -> `mcp.servers` migration
 //! with bundle `options.<harness>` overrides, and `schema/config.schema.json`.
 
@@ -14,7 +14,7 @@ use harsync_core::state::StateStore;
 use serde_json::Value;
 
 #[test]
-fn all_seven_harnesses_render_preserve_comments_and_round_trip_cleanly() {
+fn all_eight_harnesses_render_preserve_comments_and_round_trip_cleanly() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let state_dir = tmp.path().join("state");
@@ -52,6 +52,14 @@ fn all_seven_harnesses_render_preserve_comments_and_round_trip_cleanly() {
     )
     .unwrap();
 
+    // Pre-populate DSH cordis.patch.yml with comments, `!!js`, and an unmanaged MCP server.
+    fs::create_dir_all(home.join(".dsh")).unwrap();
+    fs::write(
+        home.join(".dsh/cordis.patch.yml"),
+        "# Keep DSH user patch\n- id: sandbox-policy\n  config:\n    workspaceRoot: !!js process.cwd()\n\n- insert:\n    # Keep unmanaged DSH MCP\n    - id: memory-local\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: unmanaged-dsh\n        transport: stdio\n        command: engram\n        cwd: !!js process.cwd()\n",
+    )
+    .unwrap();
+
     // Write v0.2 config + sibling harsync.lock with a bundle override setting OpenCode `protocol`.
     let cfg_path = home.join(".config/harsync/config.toml");
     fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
@@ -66,6 +74,7 @@ antigravity = true
 kiro = true
 pi = true
 omp = true
+dsh = true
 
 [mcp.remote-api]
 url = "https://mcp.example.com/v1"
@@ -84,6 +93,7 @@ mcp = ["pack-srv"]
 
 [bundles.example-pack.overrides.pack-srv]
 options.opencode = { protocol = "2026-07-28" }
+options.dsh = { startupTimeoutMs = 15000 }
 "#,
     )
     .unwrap();
@@ -163,7 +173,22 @@ options.opencode = { protocol = "2026-07-28" }
         }
     }
 
-    // 4. Second diff is completely clean (zero drift).
+    // 4. DSH preserves comments, `!!js`, and unmanaged server, applies `options.dsh`,
+    //    and renders `${credential:VAR}` with `expandTemplates: true` + `inject: [credentials]`.
+    let dsh_raw = fs::read_to_string(home.join(".dsh/cordis.patch.yml")).unwrap();
+    assert!(dsh_raw.contains("# Keep DSH user patch"));
+    assert!(dsh_raw.contains("workspaceRoot: !!js process.cwd()"));
+    assert!(dsh_raw.contains("# Keep unmanaged DSH MCP"));
+    assert!(dsh_raw.contains("cwd: !!js process.cwd()"));
+    assert!(dsh_raw.contains("serverName: unmanaged-dsh"));
+    assert!(dsh_raw.contains("serverName: pack-srv"));
+    assert!(dsh_raw.contains("startupTimeoutMs: 15000"));
+    assert!(dsh_raw.contains("${credential:PACK_KEY}"));
+    assert!(dsh_raw.contains("Bearer ${credential:EXAMPLE_TOKEN}"));
+    assert!(dsh_raw.contains("expandTemplates: true"));
+    assert!(dsh_raw.contains("- credentials"));
+
+    // 5. Second diff is completely clean (zero drift).
     let diff2 = plan_sync(&cfg, &store, &env, None, &[]).unwrap();
     assert!(
         !diff2.has_changes(false),
