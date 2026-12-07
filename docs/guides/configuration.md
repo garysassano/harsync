@@ -36,7 +36,7 @@ claude-work = { agent = "claude", config_dir = "~/.claude-work", skills = false,
 
 Each harness table supports these optional fields:
 
-- `agent` + `config_dir`: required together for an extra profile on an account-capable harness (`claude`, `codex`, `opencode`, `pi`, `omp`).
+- `agent` + `config_dir`: required together for an extra profile on an account-capable harness (`claude`, `codex`, `opencode`, `pi`, `omp`, `dsh`).
 - `skills`: defaults to smart auto-detection (`false` when the harness natively scans `[skills].source`, `true` otherwise). Set `skills = true` or `skills = false` to override explicitly.
 - `instructions`: defaults to `true` for harnesses that support a global instruction file.
 - `mcp`: defaults to `true` for harnesses that support native MCP configuration.
@@ -100,7 +100,7 @@ exclude_targets = ["pi"]
 
 - `transport` is inferred from `command` (`stdio`) or `url` (`streamable-http`) when omitted.
 - Use `pass_env = ["VAR"]` for same-name environment pass-through (compatible with every harness including Codex `env_vars`), or `env = { TARGET = { from_env = "SOURCE" } }` when renaming.
-- Secrets in sensitive environment variables or headers must use `pass_env`, `{ from_env = "VAR" }`, or `bearer_token_env = "VAR"`. `harsync` renders the native env-reference syntax required by each harness (`${VAR}`, `{env:VAR}`, or `env_vars` / `bearer_token_env_var`) and preserves comments in JSONC and TOML files.
+- Secrets in sensitive environment variables or headers must use `pass_env`, `{ from_env = "VAR" }`, or `bearer_token_env = "VAR"`. `harsync` renders the native env-reference syntax required by each harness (`${VAR}`, `{env:VAR}`, `${credential:VAR}`, or `env_vars` / `bearer_token_env_var`) and preserves comments in JSONC, TOML and YAML files.
 
 ## Agent Plugins bundles and `harsync.lock`
 

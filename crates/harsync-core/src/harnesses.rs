@@ -16,6 +16,8 @@ pub enum McpFormat {
     Jsonc,
     /// TOML.
     Toml,
+    /// YAML.
+    Yaml,
 }
 
 /// How a harness references environment variables inside its native MCP config.
@@ -26,6 +28,8 @@ pub enum EnvRefSyntax {
     DollarBrace,
     /// `{env:VAR}` interpolation inside string values (OpenCode).
     CurlyEnv,
+    /// `${credential:VAR}` template interpolation (DeepSeek Harness).
+    DollarCredential,
     /// Structured Codex fields (`env_vars`, `env_http_headers`, `bearer_token_env_var`).
     CodexNative,
     /// No verified environment-variable reference syntax; literals only.
@@ -218,6 +222,25 @@ const BUILT_IN_HARNESSES: &[HarnessSpec] = &[
             env_ref: EnvRefSyntax::DollarBrace,
         }),
     },
+    HarnessSpec {
+        name: "dsh",
+        aliases: &["deepseek-harness"],
+        skills_dir: "~/.dsh/skills",
+        also_scans: &[ScanPath {
+            path: "~/.agents/skills",
+            off_when_env: &[],
+        }],
+        one_skill_per_name: true,
+        instructions_file: Some("~/.dsh/AGENTS.md"),
+        config_dir: Some("~/.dsh"),
+        env_var: Some("DSH_HOME"),
+        mcp: Some(McpSpec {
+            path: "~/.dsh/cordis.patch.yml",
+            format: McpFormat::Yaml,
+            key_path: &["insert"],
+            env_ref: EnvRefSyntax::DollarCredential,
+        }),
+    },
 ];
 
 /// Returns all built-in harness specifications.
@@ -281,7 +304,7 @@ mod tests {
 
     #[test]
     fn account_capable_harnesses_match_registry() {
-        for name in ["claude", "codex", "opencode", "pi", "omp"] {
+        for name in ["claude", "codex", "opencode", "pi", "omp", "dsh"] {
             assert!(supports_accounts(name), "{name} should support accounts");
         }
         for name in ["antigravity", "kiro"] {
@@ -290,5 +313,24 @@ mod tests {
                 "{name} should not support accounts"
             );
         }
+    }
+
+    #[test]
+    fn dsh_uses_dsh_home_yaml_patch_and_credential_templates() {
+        let dsh = find("deepseek-harness").expect("deepseek-harness alias resolves");
+        assert_eq!(dsh.name, "dsh");
+        assert_eq!(canonical_name("dsh"), Some("dsh"));
+        assert_eq!(dsh.skills_dir, "~/.dsh/skills");
+        assert_eq!(dsh.instructions_file, Some("~/.dsh/AGENTS.md"));
+        assert_eq!(dsh.config_dir, Some("~/.dsh"));
+        assert_eq!(dsh.env_var, Some("DSH_HOME"));
+        assert!(dsh.one_skill_per_name);
+        assert_eq!(dsh.also_scans.len(), 1);
+        assert_eq!(dsh.also_scans[0].path, "~/.agents/skills");
+        let mcp = dsh.mcp.expect("dsh has mcp");
+        assert_eq!(mcp.path, "~/.dsh/cordis.patch.yml");
+        assert_eq!(mcp.format, McpFormat::Yaml);
+        assert_eq!(mcp.key_path, &["insert"]);
+        assert_eq!(mcp.env_ref, EnvRefSyntax::DollarCredential);
     }
 }

@@ -1,6 +1,6 @@
 # harsync
 
-One desired state for every AI coding harness: keep skills, global instructions, MCP servers, extra profiles and plugin bundles in sync across Claude Code, Codex, OpenCode, Antigravity CLI, Kiro CLI, Pi and OMP from a single human-owned TOML file.
+One desired state for every AI coding harness: keep skills, global instructions, MCP servers, extra profiles and plugin bundles in sync across Claude Code, Codex, OpenCode, Antigravity CLI, Kiro CLI, Pi, OMP and DeepSeek Harness (`dsh`) from a single human-owned TOML file.
 
 ## Quick start
 
@@ -20,7 +20,7 @@ follow_source_links = true
 [instructions]
 source = "~/.agents/AGENTS.md"
 
-# Harnesses that already scan ~/.agents/skills natively (codex, opencode, pi, omp)
+# Harnesses that already scan ~/.agents/skills natively (codex, opencode, pi, omp, dsh)
 # skip redundant skill links automatically unless overridden with `skills = true`.
 [harnesses]
 claude = true
