@@ -597,3 +597,51 @@ args = ["-c", "true"]
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn apply_reports_instruction_targets_disabled_in_config_apart_from_skipped_ones() {
+    let base = std::env::temp_dir().join(format!(
+        "harsync-instr-disabled-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let home = base.join("home");
+    std::fs::create_dir_all(home.join(".agents")).unwrap();
+    std::fs::write(home.join(".agents/AGENTS.md"), "# Global Instructions\n").unwrap();
+    let cfg_path = base.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"[instructions]
+source = "~/.agents/AGENTS.md"
+
+[harnesses]
+claude = true
+codex = { instructions = false }
+"#,
+    )
+    .unwrap();
+
+    let out = harsync_cmd()
+        .args(["apply", "--only", "instructions"])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("HARSYNC_CONFIG", &cfg_path)
+        .env("HARSYNC_STATE_DIR", base.join("state"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains(
+            "1 linked, 0 backed up & linked, 0 restored, 0 unchanged, 1 disabled in config"
+        ),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("skipped"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
