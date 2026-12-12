@@ -127,7 +127,9 @@ pub struct InstructionsApplyReport {
     pub restored: usize,
     /// Targets already in sync.
     pub unchanged: usize,
-    /// Targets skipped (disabled or directory in the way).
+    /// Targets whose instructions are turned off in config.
+    pub disabled: usize,
+    /// Targets skipped because a directory occupies the instruction file's path.
     pub skipped: usize,
 }
 
@@ -323,9 +325,8 @@ pub fn apply_instructions(
 
     for action in &plan.actions {
         match action {
-            InstructionAction::Disabled { .. } | InstructionAction::SkipDirectory { .. } => {
-                report.skipped += 1;
-            }
+            InstructionAction::Disabled { .. } => report.disabled += 1,
+            InstructionAction::SkipDirectory { .. } => report.skipped += 1,
             InstructionAction::Unchanged {
                 target,
                 target_path,
@@ -790,6 +791,7 @@ instructions = false
         ));
 
         let rep = apply_instructions(&plan, &mut state, &backups).unwrap();
-        assert_eq!(rep.skipped, 2);
+        assert_eq!(rep.disabled, 1);
+        assert_eq!(rep.skipped, 1);
     }
 }

@@ -206,10 +206,20 @@ fn cmd_apply(
             ));
         }
         if let Some(i) = &report.instructions {
-            lines.push(format!(
-                "  instructions: {} linked, {} backed up & linked, {} restored, {} unchanged, {} skipped",
-                i.linked, i.replaced_with_backup, i.restored, i.unchanged, i.skipped
-            ));
+            let mut summary = format!(
+                "  instructions: {} linked, {} backed up & linked, {} restored, {} unchanged",
+                i.linked, i.replaced_with_backup, i.restored, i.unchanged
+            );
+            if i.disabled > 0 {
+                summary.push_str(&format!(", {} disabled in config", i.disabled));
+            }
+            if i.skipped > 0 {
+                summary.push_str(&format!(
+                    ", {} skipped (a directory is in the way; see `harsync diff`)",
+                    i.skipped
+                ));
+            }
+            lines.push(summary);
         }
         if let Some(m) = &report.mcp {
             let mut summary = format!(
