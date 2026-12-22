@@ -1,10 +1,11 @@
-//! Portable MCP server rendering, format-preserving JSONC/TOML editors,
+//! Portable MCP server rendering, format-preserving JSONC/TOML/YAML editors,
 //! canonical ownership hashing, and secret redaction.
 
 pub mod apply;
 pub mod backups;
 pub mod format_jsonc;
 pub mod format_toml;
+pub mod format_yaml;
 pub mod live;
 pub mod plan;
 pub mod redact;
@@ -63,6 +64,7 @@ pub fn parse_native(agent: &str, raw: &str) -> anyhow::Result<NativeDoc> {
             format_jsonc::parse(spec.name, mcp.format, mcp.key_path, raw)
         }
         McpFormat::Toml => format_toml::parse(spec.name, mcp.key_path, raw),
+        McpFormat::Yaml => format_yaml::parse(spec.name, raw),
     }
 }
 
@@ -83,6 +85,7 @@ pub fn edit_native(agent: &str, raw: &str, edits: &NativeEdits) -> anyhow::Resul
             format_jsonc::edit(spec.name, mcp.format, mcp.key_path, raw, edits)?
         }
         McpFormat::Toml => format_toml::edit(spec.name, mcp.key_path, raw, edits)?,
+        McpFormat::Yaml => format_yaml::edit(spec.name, raw, edits)?,
     };
 
     // Fail-closed post-edit verification: re-parse output before ever writing to disk.

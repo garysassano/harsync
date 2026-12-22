@@ -482,7 +482,14 @@ fn compute_scan_paths(
         if scan.off_when_env.iter().any(|var| env.is_truthy(var)) {
             continue;
         }
-        let expanded = expand_home(scan.path, &env.home);
+        let expanded = if spec.name == "dsh"
+            && scan.path == "~/.agents/skills"
+            && let Some(agents_home) = env.absolute_dir("DSH_AGENTS_HOME")
+        {
+            agents_home.join("skills")
+        } else {
+            expand_home(scan.path, &env.home)
+        };
         let effective = match (default_root, target_root) {
             (Some(def), Some(dir)) => relocate_if_inside(&expanded, def, dir),
             _ => expanded,
@@ -534,6 +541,7 @@ fn mcp_path_for_root(spec: &HarnessSpec, root: &Path) -> Option<PathBuf> {
         "codex" => Some(root.join("config.toml")),
         "opencode" => Some(root.join("opencode.json")),
         "pi" | "omp" => Some(root.join("mcp.json")),
+        "dsh" => Some(root.join("cordis.patch.yml")),
         _ => None,
     }
 }
@@ -815,5 +823,66 @@ config_dir = "~/.claude"
             Env::isolated(tmp.path()).with_var("PI_CODING_AGENT_DIR", shared.to_str().unwrap());
         let err = resolve_targets(&cfg, &env).unwrap_err();
         assert_eq!(crate::classify(&err).0, Code::EnvOverlap);
+    }
+
+    #[test]
+    fn dsh_supports_profile_dsh_home_shadowing_and_agents_home_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let work = home.join(".dsh-work");
+        let custom_agents = home.join("custom-agents");
+        std::fs::create_dir_all(&work).unwrap();
+
+        let cfg = Config::parse(
+            r#"
+[skills]
+source = "~/.agents/skills"
+
+[harnesses.dsh]
+[harnesses.dsh-work]
+agent = "dsh"
+config_dir = "~/.dsh-work"
+"#,
+        )
+        .unwrap();
+
+        // Default environment: dsh auto-skips ~/.agents/skills and routes MCP to cordis.patch.yml.
+        let res = resolve_targets(&cfg, &Env::isolated(home)).unwrap();
+        let plain = res.get("dsh").unwrap();
+        assert!(!plain.skills_enabled);
+        assert!(plain.skills_auto_scanned);
+        assert_eq!(
+            plain.instructions_file.as_deref(),
+            Some(home.join(".dsh").join("AGENTS.md").as_path())
+        );
+        assert_eq!(
+            plain.mcp_file.as_deref(),
+            Some(home.join(".dsh").join("cordis.patch.yml").as_path())
+        );
+
+        // When DSH_HOME points at declared profile and DSH_AGENTS_HOME moves elsewhere,
+        // plain dsh stays on ~/.dsh and links skills because ~/.agents/skills is no longer scanned.
+        let env = Env::isolated(home)
+            .with_var("DSH_HOME", work.to_str().unwrap())
+            .with_var("DSH_AGENTS_HOME", custom_agents.to_str().unwrap());
+        let res2 = resolve_targets(&cfg, &env).unwrap();
+        let plain2 = res2.get("dsh").unwrap();
+        let work2 = res2.get("dsh-work").unwrap();
+        assert_eq!(
+            plain2.mcp_file.as_deref(),
+            Some(home.join(".dsh").join("cordis.patch.yml").as_path())
+        );
+        assert_eq!(
+            work2.mcp_file.as_deref(),
+            Some(work.join("cordis.patch.yml").as_path())
+        );
+        assert!(plain2.skills_enabled);
+        assert!(!plain2.skills_auto_scanned);
+        assert!(plain2.scan_paths.contains(&custom_agents.join("skills")));
+        assert!(matches!(
+            res2.notices.as_slice(),
+            [EnvNotice::ShadowedByProfile { env_var, agent, profile, .. }]
+                if env_var == "DSH_HOME" && agent == "dsh" && profile == "dsh-work"
+        ));
     }
 }

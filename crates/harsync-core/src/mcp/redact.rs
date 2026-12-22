@@ -303,6 +303,7 @@ mod tests {
             "headers".into(),
             json!({
                 "Authorization": "Bearer ${API_TOKEN}",
+                "X-Dsh-Auth": "Bearer ${credential:DSH_TOKEN}",
                 "X-Custom": "old-secret"
             }),
         );
@@ -316,6 +317,7 @@ mod tests {
             "headers".into(),
             json!({
                 "Authorization": "Bearer ${API_TOKEN}",
+                "X-Dsh-Auth": "Bearer ${credential:DSH_TOKEN}",
                 "X-Custom": "new-secret"
             }),
         );
@@ -326,6 +328,10 @@ mod tests {
 
         assert_eq!(ro["args"], json!(["--token=••••", "--api-key", "••••"]));
         assert_eq!(ro["headers"]["Authorization"], json!("Bearer ${API_TOKEN}"));
+        assert_eq!(
+            ro["headers"]["X-Dsh-Auth"],
+            json!("Bearer ${credential:DSH_TOKEN}")
+        );
         assert_eq!(ro["headers"]["X-Custom"], json!("••••"));
         assert_eq!(rn["headers"]["X-Custom"], json!("••••*"));
         assert_eq!(ro["url"], json!("https://••••@mcp.example.com/v1?••••"));

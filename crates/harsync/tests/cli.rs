@@ -27,6 +27,7 @@ const HOST_HOME_VARS: &[&str] = &[
     "CLINE_MCP_SETTINGS_PATH",
     "GLAB_CONFIG_DIR",
     "DSH_HOME",
+    "DSH_AGENTS_HOME",
     "CLAW_CONFIG_HOME",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
@@ -46,7 +47,7 @@ fn harsync_cmd() -> Command {
 }
 
 #[test]
-fn harnesses_json_lists_all_seven_built_ins() {
+fn harnesses_json_lists_all_eight_built_ins() {
     let out = harsync_cmd()
         .args(["harnesses", "--json"])
         .output()
@@ -58,7 +59,8 @@ fn harnesses_json_lists_all_seven_built_ins() {
     );
     let list: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON output");
     let arr = list.as_array().expect("JSON array");
-    assert_eq!(arr.len(), 7);
+    assert_eq!(arr.len(), 8);
+    assert!(arr.iter().any(|h| h["name"] == "dsh"));
 }
 
 #[test]
@@ -592,6 +594,54 @@ args = ["-c", "true"]
     assert_eq!(doc_json["ok"], true);
     assert_eq!(doc_json["loaded_layers"].as_array().unwrap().len(), 1);
     assert_eq!(doc_json["loaded_scopes"].as_array().unwrap().len(), 1);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn apply_reports_instruction_targets_disabled_in_config_apart_from_skipped_ones() {
+    let base = std::env::temp_dir().join(format!(
+        "harsync-instr-disabled-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let home = base.join("home");
+    std::fs::create_dir_all(home.join(".agents")).unwrap();
+    std::fs::write(home.join(".agents/AGENTS.md"), "# Global Instructions\n").unwrap();
+    let cfg_path = base.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"[instructions]
+source = "~/.agents/AGENTS.md"
+
+[harnesses]
+claude = true
+codex = { instructions = false }
+"#,
+    )
+    .unwrap();
+
+    let out = harsync_cmd()
+        .args(["apply", "--only", "instructions"])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("HARSYNC_CONFIG", &cfg_path)
+        .env("HARSYNC_STATE_DIR", base.join("state"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains(
+            "1 linked, 0 backed up & linked, 0 restored, 0 unchanged, 1 disabled in config"
+        ),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("skipped"), "{stdout}");
 
     let _ = std::fs::remove_dir_all(&base);
 }

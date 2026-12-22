@@ -340,9 +340,8 @@ fn project_dry_run_report(plan: &SyncPlan, force: bool) -> SyncApplyReport {
                 | InstructionAction::DriftBackupAndLink { .. } => r.replaced_with_backup += 1,
                 InstructionAction::Restore { .. } => r.restored += 1,
                 InstructionAction::Unchanged { .. } => r.unchanged += 1,
-                InstructionAction::Disabled { .. } | InstructionAction::SkipDirectory { .. } => {
-                    r.skipped += 1;
-                }
+                InstructionAction::Disabled { .. } => r.disabled += 1,
+                InstructionAction::SkipDirectory { .. } => r.skipped += 1,
             }
         }
         r
