@@ -189,6 +189,15 @@ pub enum BundleCommand {
         /// Bundle name to remove.
         name: String,
     },
+    /// Remove unpacked skills, lockfile entries, and state for bundles no longer declared in config.toml.
+    Prune {
+        /// Preview removals without writing files.
+        #[arg(long, short = 'n')]
+        dry_run: bool,
+        /// Remove locally modified bundle items as well.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 /// Subcommands under `harsync config`.

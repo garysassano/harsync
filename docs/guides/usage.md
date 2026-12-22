@@ -80,6 +80,13 @@ harsync bundle discover owner/repo
 harsync bundle check
 harsync bundle update
 harsync bundle remove team-pack
+harsync bundle prune --dry-run
 ```
 
 `harsync bundle update` unpacks selected skills and writes resolved bundle metadata and MCP definitions to the sibling `harsync.lock` without rewriting `config.toml`. Run `harsync apply` afterwards to fan changes out to your harnesses.
+
+`harsync bundle prune` cleans up after bundles you deleted from `config.toml`: it removes their unpacked skills, `harsync.lock` entries and state records, and leaves locally modified skills alone unless you pass `--force`. `harsync doctor` warns when such leftovers exist; `harsync bundle update` never deletes them.
+
+## Disabling or removing a harness
+
+Setting a harness to `false` or deleting its `[harnesses]` entry makes the next `harsync apply` remove what harsync put there: its skill links, its instruction link (restoring the file that was there before) and its unmodified MCP entries. A hand-edited MCP entry is reported as a conflict instead. Entries stay parked, untouched, while an environment variable such as `CLAUDE_CONFIG_DIR` redirects that harness to a directory no profile declares.
