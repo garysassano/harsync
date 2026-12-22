@@ -9,7 +9,8 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::{BundleConfig, EnvValue, McpServerConfig, McpTransport};
+use crate::config::{BundleConfig, McpServerConfig};
+use crate::mcp::portable::parse_portable_server;
 use crate::mcp::render::canonical_value_hash;
 use crate::paths::{Env, canonical_or_clean};
 use crate::{Code, Coded};
@@ -750,46 +751,19 @@ fn parse_plugin_mcp_json(
             });
             continue;
         }
-        let Some(obj) = entry.as_object() else {
-            skipped.push(SkippedItem {
-                kind: "mcp".into(),
-                name: name.clone(),
-                reason: "server definition must be a JSON object".into(),
-            });
-            continue;
-        };
-
-        let raw_type = obj.get("type").and_then(Value::as_str);
-        let transport = match raw_type {
-            None | Some("stdio") if obj.contains_key("command") => McpTransport::Stdio,
-            Some("http") | Some("streamable-http") if obj.contains_key("url") => {
-                McpTransport::StreamableHttp
-            }
-            None if obj.contains_key("url") => McpTransport::StreamableHttp,
-            Some("sse") => {
+        let server = match parse_portable_server(entry) {
+            Ok(server) => server,
+            Err(reason) => {
                 skipped.push(SkippedItem {
                     kind: "mcp".into(),
                     name: name.clone(),
-                    reason: "legacy sse transport is not portable".into(),
-                });
-                continue;
-            }
-            other => {
-                skipped.push(SkippedItem {
-                    kind: "mcp".into(),
-                    name: name.clone(),
-                    reason: format!("unsupported transport {other:?}"),
+                    reason,
                 });
                 continue;
             }
         };
-
-        let command = obj
-            .get("command")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        if let Some(cmd) = command.as_deref()
-            && (cmd.starts_with("./") || cmd.starts_with("../"))
+        if let Some(command) = &server.command
+            && (command.starts_with("./") || command.starts_with("../"))
         {
             skipped.push(SkippedItem {
                 kind: "mcp".into(),
@@ -798,78 +772,13 @@ fn parse_plugin_mcp_json(
             });
             continue;
         }
-
-        let args: Vec<String> = obj
-            .get("args")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let env = parse_plugin_kv_map(obj.get("env"));
-        let mut headers = parse_plugin_kv_map(obj.get("headers"));
-        let mut bearer_token_env = None;
-
-        // Promote `headers.Authorization: "Bearer ${VAR}"` -> `bearer_token_env`.
-        if let Some(EnvValue::Literal(auth)) = headers.get("Authorization").cloned()
-            && let Some(rest) = auth.strip_prefix("Bearer ")
-            && let Some(var) = extract_plugin_env_var(rest)
-        {
-            bearer_token_env = Some(var);
-            headers.remove("Authorization");
-        }
-
-        let url = obj.get("url").and_then(Value::as_str).map(str::to_string);
-
         out.push(BundleMcpItem {
             name: name.clone(),
-            server: McpServerConfig {
-                transport: Some(transport),
-                command,
-                args,
-                pass_env: Vec::new(),
-                env,
-                url,
-                headers,
-                bearer_token_env,
-                targets: None,
-                exclude_targets: Vec::new(),
-                options: BTreeMap::new(),
-            },
+            server,
         });
     }
 
     Ok(())
-}
-
-fn parse_plugin_kv_map(val: Option<&Value>) -> BTreeMap<String, EnvValue> {
-    let mut map = BTreeMap::new();
-    let Some(obj) = val.and_then(Value::as_object) else {
-        return map;
-    };
-    for (k, v) in obj {
-        if let Some(s) = v.as_str() {
-            if let Some(var) = extract_plugin_env_var(s) {
-                map.insert(k.clone(), EnvValue::FromEnv { from_env: var });
-            } else {
-                map.insert(k.clone(), EnvValue::Literal(s.to_string()));
-            }
-        }
-    }
-    map
-}
-
-fn extract_plugin_env_var(raw: &str) -> Option<String> {
-    let inner = raw
-        .strip_prefix("${env:")
-        .and_then(|r| r.strip_suffix('}'))
-        .or_else(|| raw.strip_prefix("${").and_then(|r| r.strip_suffix('}')))?;
-    let valid = !inner.is_empty() && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    valid.then(|| inner.to_string())
 }
 
 fn is_agent_plugins_schema(schema: &str) -> bool {

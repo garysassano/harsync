@@ -683,7 +683,7 @@ fn validate_env_value(
     }
 }
 
-fn validate_url(server: &str, url: &str) -> anyhow::Result<()> {
+pub(crate) fn validate_url(server: &str, url: &str) -> anyhow::Result<()> {
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))

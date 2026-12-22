@@ -6,9 +6,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::Serialize;
-use serde_json::{Map, Value};
 
-use crate::config::{Config, EnvValue, McpServerConfig, McpTransport, schema_directive};
+use crate::config::{Config, McpTransport, schema_directive};
 use crate::harnesses;
 use crate::instructions::{
     InstructionAction, InstructionsApplyReport, InstructionsPlan, apply_instructions,
@@ -19,12 +18,10 @@ use crate::mcp::apply::{McpApplyReport, apply_mcp};
 use crate::mcp::plan::{
     McpChangeKind, McpEntryPlan, McpPlan, ParkedNotice, ResolutionSpec, plan_mcp,
 };
-use crate::mcp::render::validate_server_for_client;
 use crate::paths::{Env, fold_home};
 use crate::resolve::{EnvNotice, Resolution, resolve_targets};
 use crate::skills::{SkillEntryAction, SkillsApplyReport, SkillsPlan, apply_skills, plan_skills};
 use crate::state::{OperationLock, State, StateStore};
-use crate::{Code, Coded};
 
 /// Resource subset filter for `apply` and `diff`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -674,202 +671,6 @@ fn format_count_status(synced: usize, pending: usize, conflicts: usize) -> Strin
     parts.join(", ")
 }
 
-/// Exports configured MCP servers in standard portable `mcp.json` format
-/// (`{"mcpServers": { ... }}`), compatible with Agent Plugins, `mcpfs`, and
-/// generic MCP clients.
-///
-/// Environment references are rendered as `${VAR}` and never expanded to live
-/// secret values; plaintext secrets in sensitive keys are rejected.
-pub fn export_portable_mcp_json(config: &Config, only_names: &[String]) -> anyhow::Result<Value> {
-    let locks = LockfileSet::load_for_config(config)?;
-    let effective = resolve_effective_mcp_servers(config, &locks)?;
-    let mut servers_map = Map::new();
-
-    for requested in only_names {
-        if !effective.contains_key(requested) {
-            return Err(anyhow::Error::new(
-                Coded::new(
-                    Code::ConfigInvalid,
-                    format!("unknown MCP server '{requested}'"),
-                )
-                .with("server", requested.as_str()),
-            ));
-        }
-    }
-
-    for (name, eff) in &effective {
-        if !only_names.is_empty() && !only_names.contains(name) {
-            continue;
-        }
-        let server = &eff.server;
-        // Reject plaintext secrets in sensitive env/header keys.
-        validate_server_for_client("claude", name, server)?;
-
-        let mut entry = Map::new();
-        if let Some(cmd) = &server.command {
-            entry.insert("command".into(), Value::String(cmd.clone()));
-            if !server.args.is_empty() {
-                entry.insert(
-                    "args".into(),
-                    Value::Array(server.args.iter().cloned().map(Value::String).collect()),
-                );
-            }
-            let eff_env = server.effective_env();
-            if !eff_env.is_empty() {
-                let mut env_obj = Map::new();
-                for (k, v) in &eff_env {
-                    let rendered = match v {
-                        EnvValue::Literal(s) => s.clone(),
-                        EnvValue::FromEnv { from_env } => format!("${{{from_env}}}"),
-                    };
-                    env_obj.insert(k.clone(), Value::String(rendered));
-                }
-                entry.insert("env".into(), Value::Object(env_obj));
-            }
-        } else if let Some(url) = &server.url {
-            entry.insert("type".into(), Value::String("http".into()));
-            entry.insert("url".into(), Value::String(url.clone()));
-            let mut headers_obj = Map::new();
-            for (k, v) in &server.headers {
-                let rendered = match v {
-                    EnvValue::Literal(s) => s.clone(),
-                    EnvValue::FromEnv { from_env } => format!("${{{from_env}}}"),
-                };
-                headers_obj.insert(k.clone(), Value::String(rendered));
-            }
-            if let Some(var) = &server.bearer_token_env {
-                headers_obj.insert(
-                    "Authorization".into(),
-                    Value::String(format!("Bearer ${{{var}}}")),
-                );
-            }
-            if !headers_obj.is_empty() {
-                entry.insert("headers".into(), Value::Object(headers_obj));
-            }
-        }
-        servers_map.insert(name.clone(), Value::Object(entry));
-    }
-
-    Ok(serde_json::json!({ "mcpServers": servers_map }))
-}
-
-/// Converts a standard portable `mcp.json` (`{"mcpServers": {...}}`) document
-/// into copy-pasteable `harsync` `[mcp.<name>]` TOML.
-///
-/// `${VAR}` references in `env` become `pass_env` when the variable name matches
-/// the key, or `{ from_env = "VAR" }` when renamed; `Authorization: Bearer ${VAR}`
-/// becomes `bearer_token_env`.
-pub fn import_portable_mcp_json(raw: &str) -> anyhow::Result<String> {
-    let val: Value = jsonc_parser::parse_to_serde_value::<Value>(raw, &Default::default())
-        .map_err(|e| {
-            Coded::new(
-                Code::ConfigInvalid,
-                format!("invalid JSON/JSONC in mcp.json: {e}"),
-            )
-        })?;
-
-    let servers_obj = val
-        .get("mcpServers")
-        .or_else(|| val.get("mcp").and_then(|m| m.get("servers")))
-        .and_then(Value::as_object)
-        .ok_or_else(|| {
-            Coded::new(
-                Code::ConfigInvalid,
-                "expected top-level \"mcpServers\" object in mcp.json",
-            )
-        })?;
-
-    let mut parsed_servers: BTreeMap<String, McpServerConfig> = BTreeMap::new();
-    for (name, entry) in servers_obj {
-        let Some(obj) = entry.as_object() else {
-            continue;
-        };
-        let mut srv = McpServerConfig::default();
-        if let Some(cmd) = obj.get("command").and_then(Value::as_str) {
-            srv.command = Some(cmd.to_string());
-            if let Some(args) = obj.get("args").and_then(Value::as_array) {
-                srv.args = args
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect();
-            }
-            if let Some(env_map) = obj.get("env").and_then(Value::as_object) {
-                for (k, v) in env_map {
-                    let Some(s) = v.as_str() else { continue };
-                    if let Some(var) = extract_env_ref_name(s) {
-                        if var == k {
-                            srv.pass_env.push(var.to_string());
-                        } else {
-                            srv.env.insert(
-                                k.clone(),
-                                EnvValue::FromEnv {
-                                    from_env: var.to_string(),
-                                },
-                            );
-                        }
-                    } else {
-                        srv.env.insert(k.clone(), EnvValue::Literal(s.to_string()));
-                    }
-                }
-                srv.pass_env.sort();
-            }
-        } else if let Some(url) = obj
-            .get("url")
-            .or_else(|| obj.get("serverUrl"))
-            .and_then(Value::as_str)
-        {
-            srv.url = Some(url.to_string());
-            if let Some(headers) = obj.get("headers").and_then(Value::as_object) {
-                for (k, v) in headers {
-                    let Some(s) = v.as_str() else { continue };
-                    if k.eq_ignore_ascii_case("authorization")
-                        && let Some(rest) = s.strip_prefix("Bearer ")
-                        && let Some(var) = extract_env_ref_name(rest)
-                    {
-                        srv.bearer_token_env = Some(var.to_string());
-                        continue;
-                    }
-                    if let Some(var) = extract_env_ref_name(s) {
-                        srv.headers.insert(
-                            k.clone(),
-                            EnvValue::FromEnv {
-                                from_env: var.to_string(),
-                            },
-                        );
-                    } else {
-                        srv.headers
-                            .insert(k.clone(), EnvValue::Literal(s.to_string()));
-                    }
-                }
-            }
-        }
-        parsed_servers.insert(name.clone(), srv);
-    }
-
-    #[derive(Serialize)]
-    struct Wrapper {
-        mcp: BTreeMap<String, McpServerConfig>,
-    }
-    let rendered = toml::to_string_pretty(&Wrapper {
-        mcp: parsed_servers,
-    })
-    .map_err(|e| Coded::wrap(Code::Other, "serializing imported MCP TOML", e.into()))?;
-    Ok(rendered)
-}
-
-fn extract_env_ref_name(raw: &str) -> Option<&str> {
-    let inner = raw
-        .strip_prefix("${")
-        .and_then(|s| s.strip_suffix('}'))
-        .or_else(|| raw.strip_prefix("{env:").and_then(|s| s.strip_suffix('}')))?;
-    if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        Some(inner)
-    } else {
-        None
-    }
-}
-
 /// Starter configuration generated by `harsync init`.
 #[derive(Debug, Clone, Serialize)]
 pub struct StarterConfig {
@@ -963,49 +764,6 @@ pub fn render_starter_config(env: &Env, version: &str) -> StarterConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn export_portable_mcp_json_uses_env_refs_and_rejects_plaintext_secrets() {
-        let cfg = Config::parse(
-            r#"
-[harnesses]
-claude = true
-
-[mcp.docs]
-command = "npx"
-args = ["-y", "@example/docs-mcp@1.0.0"]
-pass_env = ["DOCS_API_KEY"]
-env = { LOG_LEVEL = "info" }
-
-[mcp.remote]
-url = "https://mcp.example.com/v1"
-bearer_token_env = "REMOTE_TOKEN"
-"#,
-        )
-        .unwrap();
-
-        let exported = export_portable_mcp_json(&cfg, &[]).unwrap();
-        assert_eq!(exported["mcpServers"]["docs"]["command"], "npx");
-        assert_eq!(
-            exported["mcpServers"]["docs"]["env"]["DOCS_API_KEY"],
-            "${DOCS_API_KEY}"
-        );
-        assert_eq!(
-            exported["mcpServers"]["remote"]["headers"]["Authorization"],
-            "Bearer ${REMOTE_TOKEN}"
-        );
-
-        let filtered = export_portable_mcp_json(&cfg, &["docs".into()]).unwrap();
-        assert!(filtered["mcpServers"]["docs"].is_object());
-        assert!(filtered["mcpServers"].get("remote").is_none());
-
-        // Round-trip via import_portable_mcp_json produces valid v0.2 TOML with pass_env!
-        let imported_toml =
-            import_portable_mcp_json(&serde_json::to_string(&exported).unwrap()).unwrap();
-        assert!(imported_toml.contains("[mcp.docs]"));
-        assert!(imported_toml.contains("pass_env = [\"DOCS_API_KEY\"]"));
-        assert!(imported_toml.contains("bearer_token_env = \"REMOTE_TOKEN\""));
-    }
 
     #[test]
     fn starter_config_detects_installed_harnesses_and_parses_cleanly() {
