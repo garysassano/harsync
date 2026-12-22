@@ -1,22 +1,26 @@
 //! Agent Plugins specification (`https://agent-plugins.org/schemas/1.x/plugin.schema.json`)
-//! bundle discovery, selection fingerprinting, desired-state planning, and
-//! safe unpacking/updating/removal.
+//! bundle discovery and selection. [`update_bundles`] plans and applies updates.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::{BundleConfig, Config, EnvValue, McpServerConfig, McpTransport};
-use crate::lockfile::{LockedBundle, LockfileSet};
+use crate::config::{BundleConfig, EnvValue, McpServerConfig, McpTransport};
 use crate::mcp::render::canonical_value_hash;
-use crate::paths::{Env, canonical_or_clean, expand_home, lexical_clean, sha256_hex};
-use crate::state::{BundleRecord, State};
+use crate::paths::{Env, canonical_or_clean};
 use crate::{Code, Coded};
+
+mod source;
+mod sync;
+mod tree;
+
+use source::BundleSource;
+pub use sync::{prune_removed_bundles, remove_bundle, update_bundles};
+pub use tree::compute_dir_file_hashes;
 
 /// Marketplace catalog locations searched in priority order.
 const MARKETPLACE_CATALOGS: &[&str] = &[
@@ -102,7 +106,7 @@ pub struct BundleDiscovery {
 }
 
 /// Planned or applied status for a single skill or MCP item inside a bundle.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BundleItemAction {
     /// Newly installed item.
@@ -161,7 +165,7 @@ pub fn discover_source(
     git_ref: Option<&str>,
     env: &Env,
 ) -> anyhow::Result<BundleDiscovery> {
-    let acquired = acquire_source(source, git_ref, env)?;
+    let acquired = BundleSource::parse(source, git_ref, env)?.acquire()?;
     let (plugins, warnings) = discover_plugins(&acquired.scan_root)?;
     Ok(BundleDiscovery {
         source: source.to_string(),
@@ -223,638 +227,6 @@ pub fn describe_mcp_config_diff(old: &McpServerConfig, new: &McpServerConfig) ->
     } else {
         format!("changed: {}", changed.join(", "))
     }
-}
-
-/// Decides whether `check` or `update` can take the fast path without fetching
-/// the remote Git repository.
-///
-/// Every input that affects the unpacked result must be unchanged: remote HEAD
-/// matches recorded commit, no missing or locally drifted items, no pinned ref,
-/// not a local directory or GitHub `/tree/` URL, AND `prev.selection` equals
-/// [`selection_fingerprint`].
-#[allow(clippy::too_many_arguments)]
-pub fn can_skip_fetch(
-    bundle: &BundleConfig,
-    prev: &BundleRecord,
-    remote_head: Option<&str>,
-    has_missing_item: bool,
-    has_local_drift: bool,
-    pinned_ref: Option<&str>,
-    is_local_dir: bool,
-) -> bool {
-    if has_missing_item
-        || has_local_drift
-        || pinned_ref.is_some_and(|r| !r.is_empty())
-        || prev.commit.is_empty()
-        || is_local_dir
-        || is_github_tree_url(&bundle.source)
-    {
-        return false;
-    }
-    if prev.selection.is_empty() || prev.selection != selection_fingerprint(bundle) {
-        return false;
-    }
-    remote_head.is_some_and(|head| !head.is_empty() && head == prev.commit)
-}
-
-/// Plans (and optionally applies when `!dry_run`) updates for a single declared
-/// bundle against `config`, `locks`, and `state`.
-///
-/// `config` is never mutated: unpacked skills are written under `[skills].source`
-/// and resolved MCP definitions + skill digests are written to the bundle's
-/// sibling `harsync.lock`.
-#[allow(clippy::too_many_arguments)]
-pub fn sync_bundle(
-    name: &str,
-    bundle: &BundleConfig,
-    config: &Config,
-    locks: &mut LockfileSet,
-    state: &mut State,
-    env: &Env,
-    dry_run: bool,
-    force: bool,
-) -> anyhow::Result<BundleCheckReport> {
-    let scope_id = config.bundle_scope(name);
-    let skills_root = config
-        .skills_for_scope(scope_id)
-        .map(|s| expand_home(&s.source, &env.home));
-
-    let prev = state.bundles.get(name).cloned();
-    let prev_lock = locks.get_bundle(config, name).cloned();
-    let is_local = is_local_directory_source(&bundle.source, env);
-
-    // Check fast path when we already have state, lockfile, and a remote repo.
-    if let (Some(prev_rec), Some(prev_locked)) = (&prev, &prev_lock) {
-        let (has_missing, has_drift) =
-            detect_local_bundle_drift(prev_rec, prev_locked, skills_root.as_deref());
-        let remote_head = if !is_local && !is_github_tree_url(&bundle.source) {
-            git_ls_remote_head(&remote_git_url(&bundle.source))
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
-        if can_skip_fetch(
-            bundle,
-            prev_rec,
-            remote_head.as_deref(),
-            has_missing,
-            has_drift,
-            bundle.rev.as_deref(),
-            is_local,
-        ) {
-            return Ok(BundleCheckReport {
-                name: name.to_string(),
-                commit: prev_rec.commit.clone(),
-                version: prev_rec.version.clone(),
-                skipped_fetch: true,
-                items: Vec::new(),
-                new_skills: Vec::new(),
-                new_mcps: Vec::new(),
-            });
-        }
-    }
-
-    let acquired = acquire_source(&bundle.source, bundle.rev.as_deref(), env)?;
-    let (plugin, locked_plugin, locked_path) = if let Some(rel_path) = bundle.path.as_deref() {
-        let info = inspect_plain_skills_dir(name, &acquired.scan_root, rel_path)?;
-        let p = info.path.clone();
-        (info, String::new(), Some(p))
-    } else {
-        let (plugins, _) = discover_plugins(&acquired.scan_root)?;
-        let plugin_name = bundle.plugin.as_deref().unwrap_or(name);
-        let found = plugins
-            .into_iter()
-            .find(|p| p.name == plugin_name)
-            .ok_or_else(|| {
-                Coded::new(
-                    Code::ConfigInvalid,
-                    format!(
-                        "bundles.{name}: plugin '{plugin_name}' not found in {}",
-                        bundle.source
-                    ),
-                )
-            })?;
-        if let Some(problem) = &found.problem {
-            return Err(anyhow::Error::new(Coded::new(
-                Code::ConfigInvalid,
-                format!("bundles.{name}: plugin '{plugin_name}' is invalid: {problem}"),
-            )));
-        }
-        (found, plugin_name.to_string(), None)
-    };
-    let plugin = &plugin;
-
-    // Validate explicit selection lists against plugin items and skipped items.
-    let selected_skills = select_bundle_skills(name, bundle, plugin)?;
-    let selected_mcps = select_bundle_mcps(name, bundle, plugin)?;
-
-    let known_skills: Vec<String> = plugin.skills.iter().map(|s| s.name.clone()).collect();
-    let known_mcps: Vec<String> = plugin.mcps.iter().map(|m| m.name.clone()).collect();
-
-    let (new_skills, new_mcps) = match &prev {
-        Some(prev_rec) => (
-            find_new_items(
-                &known_skills,
-                &prev_rec.known_skills,
-                !bundle.skills.is_empty() && !bundle.selects_all_skills(),
-            ),
-            find_new_items(
-                &known_mcps,
-                &prev_rec.known_mcps,
-                !bundle.mcp.is_empty() && !bundle.selects_all_mcp(),
-            ),
-        ),
-        None => (Vec::new(), Vec::new()),
-    };
-
-    let mut report_items = Vec::new();
-    let mut next_skills_state: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    let mut next_mcps_state: BTreeMap<String, String> = BTreeMap::new();
-    let mut next_locked_mcps: BTreeMap<String, McpServerConfig> = BTreeMap::new();
-
-    // --- Plan & apply skills ---
-    let mut selected_skill_rel_paths = BTreeSet::new();
-    if !selected_skills.is_empty() {
-        let root = skills_root.as_ref().ok_or_else(|| {
-            Coded::new(
-                Code::ConfigInvalid,
-                format!(
-                    "bundles.{name}: bundle selects skills, but [skills].source is not configured for this scope"
-                ),
-            )
-        })?;
-
-        for skill in &selected_skills {
-            let rel_path = match &bundle.into {
-                Some(into) => format!("{into}/{}", skill.name),
-                None => skill.name.clone(),
-            };
-            selected_skill_rel_paths.insert(rel_path.clone());
-            let dest_dir = root.join(&rel_path);
-            let want_hashes = compute_dir_file_hashes(&skill.source_dir)?;
-
-            let prev_hashes = prev.as_ref().and_then(|p| p.skills.get(&rel_path));
-
-            if !dest_dir.exists() {
-                report_items.push(BundleItemReport {
-                    kind: "skill",
-                    name: rel_path.clone(),
-                    action: BundleItemAction::Install,
-                    detail: None,
-                });
-                if !dry_run {
-                    copy_skill_dir(&skill.source_dir, &dest_dir)?;
-                }
-                next_skills_state.insert(rel_path, want_hashes);
-            } else {
-                let cur_hashes = compute_dir_file_hashes(&dest_dir)?;
-                if file_hashes_equal(&cur_hashes, &want_hashes) {
-                    report_items.push(BundleItemReport {
-                        kind: "skill",
-                        name: rel_path.clone(),
-                        action: BundleItemAction::UpToDate,
-                        detail: None,
-                    });
-                    next_skills_state.insert(rel_path, want_hashes);
-                } else if let Some(prev_h) = prev_hashes
-                    && !file_hashes_equal(&cur_hashes, prev_h)
-                    && !force
-                {
-                    report_items.push(BundleItemReport {
-                        kind: "skill",
-                        name: rel_path.clone(),
-                        action: BundleItemAction::Modified,
-                        detail: Some("locally modified; pass --force to overwrite".into()),
-                    });
-                    next_skills_state.insert(rel_path, prev_h.clone());
-                } else {
-                    report_items.push(BundleItemReport {
-                        kind: "skill",
-                        name: rel_path.clone(),
-                        action: BundleItemAction::Update,
-                        detail: None,
-                    });
-                    if !dry_run {
-                        fs::remove_dir_all(&dest_dir)?;
-                        copy_skill_dir(&skill.source_dir, &dest_dir)?;
-                    }
-                    next_skills_state.insert(rel_path, want_hashes);
-                }
-            }
-        }
-    }
-
-    // Prune previously owned skills that were deselected or removed upstream.
-    if let (Some(prev_rec), Some(root)) = (&prev, &skills_root) {
-        for (old_rel, prev_h) in &prev_rec.skills {
-            if selected_skill_rel_paths.contains(old_rel) {
-                continue;
-            }
-            let dest_dir = root.join(old_rel);
-            if !dest_dir.exists() {
-                continue;
-            }
-            let cur_hashes = compute_dir_file_hashes(&dest_dir)?;
-            if !file_hashes_equal(&cur_hashes, prev_h) && !force {
-                report_items.push(BundleItemReport {
-                    kind: "skill",
-                    name: old_rel.clone(),
-                    action: BundleItemAction::Modified,
-                    detail: Some("deselected but locally modified; kept on disk".into()),
-                });
-                next_skills_state.insert(old_rel.clone(), prev_h.clone());
-            } else {
-                report_items.push(BundleItemReport {
-                    kind: "skill",
-                    name: old_rel.clone(),
-                    action: BundleItemAction::Remove,
-                    detail: None,
-                });
-                if !dry_run {
-                    fs::remove_dir_all(&dest_dir)?;
-                    prune_empty_parents(dest_dir.parent(), root);
-                }
-            }
-        }
-    }
-
-    // --- Plan & lock MCP servers (stored in sibling harsync.lock, never rewriting config.toml) ---
-    let mut selected_mcp_names = BTreeSet::new();
-    for mcp_item in &selected_mcps {
-        if config.mcp.contains_key(&mcp_item.name) {
-            return Err(anyhow::Error::new(
-                Coded::new(
-                    Code::ConfigInvalid,
-                    format!(
-                        "bundles.{name}: MCP server '{}' collides with user [mcp.{}]; remove one or exclude it from bundles.{name}",
-                        mcp_item.name, mcp_item.name
-                    ),
-                )
-                .with("bundle", name)
-                .with("server", mcp_item.name.as_str()),
-            ));
-        }
-
-        selected_mcp_names.insert(mcp_item.name.clone());
-        let desired = mcp_item.server.clone();
-        let want_hash = hash_mcp_server(&desired);
-        let prev_locked_srv = prev_lock.as_ref().and_then(|l| l.mcp.get(&mcp_item.name));
-
-        match prev_locked_srv {
-            None => {
-                report_items.push(BundleItemReport {
-                    kind: "mcp",
-                    name: mcp_item.name.clone(),
-                    action: BundleItemAction::Install,
-                    detail: None,
-                });
-            }
-            Some(old_srv) => {
-                if hash_mcp_server(old_srv) == want_hash {
-                    report_items.push(BundleItemReport {
-                        kind: "mcp",
-                        name: mcp_item.name.clone(),
-                        action: BundleItemAction::UpToDate,
-                        detail: None,
-                    });
-                } else {
-                    let detail = describe_mcp_config_diff(old_srv, &desired);
-                    report_items.push(BundleItemReport {
-                        kind: "mcp",
-                        name: mcp_item.name.clone(),
-                        action: BundleItemAction::Update,
-                        detail: Some(detail),
-                    });
-                }
-            }
-        }
-        next_mcps_state.insert(mcp_item.name.clone(), want_hash);
-        next_locked_mcps.insert(mcp_item.name.clone(), desired);
-    }
-
-    // Report deselected or upstream-removed MCP servers from the previous lock.
-    if let Some(prev_locked) = &prev_lock {
-        for old_name in prev_locked.mcp.keys() {
-            if !selected_mcp_names.contains(old_name) {
-                report_items.push(BundleItemReport {
-                    kind: "mcp",
-                    name: old_name.clone(),
-                    action: BundleItemAction::Remove,
-                    detail: None,
-                });
-            }
-        }
-    }
-
-    if !dry_run {
-        let fp = selection_fingerprint(bundle);
-        locks.set_bundle(
-            config,
-            name,
-            LockedBundle {
-                source: bundle.source.clone(),
-                plugin: locked_plugin,
-                path: locked_path,
-                rev: bundle.rev.clone(),
-                commit: acquired.commit.clone(),
-                version: plugin.version.clone(),
-                selection: fp.clone(),
-                skills: next_skills_state.clone(),
-                mcp: next_locked_mcps,
-            },
-        );
-        state.bundles.insert(
-            name.to_string(),
-            BundleRecord {
-                commit: acquired.commit.clone(),
-                version: plugin.version.clone(),
-                plugin_path: plugin.path.clone(),
-                known_skills,
-                known_mcps,
-                skills: next_skills_state,
-                mcps: next_mcps_state,
-                selection: fp,
-            },
-        );
-    }
-
-    Ok(BundleCheckReport {
-        name: name.to_string(),
-        commit: acquired.commit,
-        version: plugin.version.clone(),
-        skipped_fetch: false,
-        items: report_items,
-        new_skills,
-        new_mcps,
-    })
-}
-
-/// Removes a bundle's unmodified unpacked skills and clears its lockfile and
-/// state records without mutating `config.toml`.
-pub fn remove_bundle(
-    name: &str,
-    config: &Config,
-    locks: &mut LockfileSet,
-    state: &mut State,
-    env: &Env,
-    force: bool,
-) -> anyhow::Result<Vec<BundleItemReport>> {
-    remove_bundle_inner(name, config, locks, state, env, false, force)
-}
-
-/// Plans (and removes when `!dry_run`) any bundles still present in `state` or
-/// `locks` that are no longer declared in their owning config file.
-///
-/// Lockfile orphans are pruned strictly from the lockfile that no longer
-/// declares them, so an active bundle of the same name in another scope's
-/// lockfile is never touched.
-pub fn prune_removed_bundles(
-    config: &Config,
-    locks: &mut LockfileSet,
-    state: &mut State,
-    env: &Env,
-    dry_run: bool,
-    force: bool,
-) -> anyhow::Result<Vec<BundleCheckReport>> {
-    let lock_orphans = locks.orphan_bundles(config);
-    let mut reports = Vec::new();
-    let mut handled_state_names: BTreeSet<String> = BTreeSet::new();
-
-    for (lock_path, name) in lock_orphans {
-        let is_active_elsewhere = config.bundles.contains_key(&name);
-        let locked_entry = locks
-            .files
-            .get(&lock_path)
-            .and_then(|lf| lf.bundles.get(&name))
-            .cloned();
-        let commit = locked_entry
-            .as_ref()
-            .map(|l| l.commit.clone())
-            .unwrap_or_default();
-        let version = locked_entry
-            .as_ref()
-            .map(|l| l.version.clone())
-            .unwrap_or_default();
-
-        if is_active_elsewhere {
-            // Stale lockfile entry in a different lockfile while another scope
-            // actively declares a bundle of the same name: clean ONLY the stale
-            // lockfile entry without touching the active scope's unpacked skills
-            // or state record.
-            let mut items = Vec::new();
-            if let Some(locked) = &locked_entry {
-                for rel_path in locked.skills.keys() {
-                    items.push(BundleItemReport {
-                        kind: "skill",
-                        name: rel_path.clone(),
-                        action: BundleItemAction::Remove,
-                        detail: Some(format!("stale lockfile entry in {}", lock_path.display())),
-                    });
-                }
-                for mcp_name in locked.mcp.keys() {
-                    items.push(BundleItemReport {
-                        kind: "mcp",
-                        name: mcp_name.clone(),
-                        action: BundleItemAction::Remove,
-                        detail: Some(format!("stale lockfile entry in {}", lock_path.display())),
-                    });
-                }
-            }
-            if !dry_run {
-                locks.remove_bundle_at(&lock_path, &name);
-            }
-            reports.push(BundleCheckReport {
-                name,
-                commit,
-                version,
-                skipped_fetch: false,
-                items,
-                new_skills: Vec::new(),
-                new_mcps: Vec::new(),
-            });
-        } else {
-            handled_state_names.insert(name.clone());
-            let items = remove_bundle_inner(&name, config, locks, state, env, dry_run, force)?;
-            reports.push(BundleCheckReport {
-                name,
-                commit,
-                version,
-                skipped_fetch: false,
-                items,
-                new_skills: Vec::new(),
-                new_mcps: Vec::new(),
-            });
-        }
-    }
-
-    let remaining_state_orphans: Vec<String> = state
-        .bundles
-        .keys()
-        .filter(|name| {
-            !config.bundles.contains_key(name.as_str())
-                && !handled_state_names.contains(name.as_str())
-        })
-        .cloned()
-        .collect();
-    for name in remaining_state_orphans {
-        let commit = state
-            .bundles
-            .get(&name)
-            .map(|r| r.commit.clone())
-            .unwrap_or_default();
-        let version = state
-            .bundles
-            .get(&name)
-            .map(|r| r.version.clone())
-            .unwrap_or_default();
-        let items = remove_bundle_inner(&name, config, locks, state, env, dry_run, force)?;
-        reports.push(BundleCheckReport {
-            name,
-            commit,
-            version,
-            skipped_fetch: false,
-            items,
-            new_skills: Vec::new(),
-            new_mcps: Vec::new(),
-        });
-    }
-
-    Ok(reports)
-}
-
-fn remove_bundle_inner(
-    name: &str,
-    config: &Config,
-    locks: &mut LockfileSet,
-    state: &mut State,
-    env: &Env,
-    dry_run: bool,
-    force: bool,
-) -> anyhow::Result<Vec<BundleItemReport>> {
-    let mut items = Vec::new();
-    let scope_id = config.bundle_scope(name);
-    let mut candidate_roots: Vec<PathBuf> = Vec::new();
-    if let Some(s) = config.skills_for_scope(scope_id) {
-        candidate_roots.push(expand_home(&s.source, &env.home));
-    }
-    for s in config.provenance.scope_skills.values() {
-        let p = expand_home(&s.source, &env.home);
-        if !candidate_roots.contains(&p) {
-            candidate_roots.push(p);
-        }
-    }
-
-    let skill_hashes: BTreeMap<String, BTreeMap<String, String>> = state
-        .bundles
-        .get(name)
-        .map(|r| r.skills.clone())
-        .or_else(|| locks.get_bundle(config, name).map(|l| l.skills.clone()))
-        .unwrap_or_default();
-
-    for (rel_path, prev_h) in &skill_hashes {
-        let Some((root, dest)) = candidate_roots
-            .iter()
-            .map(|r| (r, r.join(rel_path)))
-            .find(|(_, d)| d.exists())
-        else {
-            continue;
-        };
-        let cur_h = compute_dir_file_hashes(&dest)?;
-        if !file_hashes_equal(&cur_h, prev_h) && !force {
-            items.push(BundleItemReport {
-                kind: "skill",
-                name: rel_path.clone(),
-                action: BundleItemAction::Modified,
-                detail: Some("locally modified; detached and kept on disk".into()),
-            });
-        } else {
-            if !dry_run {
-                fs::remove_dir_all(&dest)?;
-                prune_empty_parents(dest.parent(), root);
-            }
-            items.push(BundleItemReport {
-                kind: "skill",
-                name: rel_path.clone(),
-                action: BundleItemAction::Remove,
-                detail: None,
-            });
-        }
-    }
-
-    if let Some(locked) = locks.get_bundle(config, name).cloned() {
-        for mcp_name in locked.mcp.keys() {
-            items.push(BundleItemReport {
-                kind: "mcp",
-                name: mcp_name.clone(),
-                action: BundleItemAction::Remove,
-                detail: None,
-            });
-        }
-    }
-
-    if !dry_run {
-        locks.remove_bundle(config, name);
-        state.bundles.remove(name);
-    }
-    Ok(items)
-}
-
-fn detect_local_bundle_drift(
-    prev: &BundleRecord,
-    prev_lock: &LockedBundle,
-    skills_root: Option<&Path>,
-) -> (bool, bool) {
-    let mut missing = false;
-    let mut drift = false;
-
-    if let Some(root) = skills_root {
-        for (rel, expected_hashes) in &prev.skills {
-            let dir = root.join(rel);
-            if !dir.exists() {
-                missing = true;
-            } else if compute_dir_file_hashes(&dir)
-                .ok()
-                .is_none_or(|cur| !file_hashes_equal(&cur, expected_hashes))
-            {
-                drift = true;
-            }
-        }
-    }
-
-    if prev_lock
-        .skills
-        .values()
-        .flat_map(BTreeMap::values)
-        .any(|digest| !digest.starts_with("sha256:"))
-    {
-        drift = true;
-    }
-
-    for (mcp_name, expected_hash) in &prev.mcps {
-        match prev_lock.mcp.get(mcp_name) {
-            None => missing = true,
-            Some(srv) => {
-                if &hash_mcp_server(srv) != expected_hash {
-                    drift = true;
-                }
-            }
-        }
-    }
-
-    (missing, drift)
-}
-
-fn find_new_items(current: &[String], known: &[String], explicit_list: bool) -> Vec<String> {
-    if !explicit_list {
-        return Vec::new();
-    }
-    let known_set: BTreeSet<&str> = known.iter().map(String::as_str).collect();
-    current
-        .iter()
-        .filter(|item| !known_set.contains(item.as_str()))
-        .cloned()
-        .collect()
 }
 
 fn select_bundle_skills(
@@ -947,230 +319,6 @@ fn select_bundle_mcps(
         }
     }
     Ok(out)
-}
-
-// --- Source acquisition ---
-
-struct AcquiredSource {
-    _temp: Option<TempDirGuard>,
-    scan_root: PathBuf,
-    commit: String,
-}
-
-struct TempDirGuard(PathBuf);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn is_local_directory_source(source: &str, env: &Env) -> bool {
-    let p = expand_home(source, &env.home);
-    p.is_dir()
-}
-
-fn is_github_tree_url(source: &str) -> bool {
-    source.starts_with("https://github.com/") && source.contains("/tree/")
-}
-
-fn remote_git_url(source: &str) -> String {
-    if source.starts_with("https://") || source.starts_with("http://") || source.starts_with("git@")
-    {
-        source.to_string()
-    } else if source.split('/').count() == 2 && !source.contains(':') {
-        format!("https://github.com/{source}.git")
-    } else {
-        source.to_string()
-    }
-}
-
-fn validate_git_ref(r: &str) -> anyhow::Result<()> {
-    if r.starts_with('-') || r.chars().any(|c| c == '\0' || c.is_whitespace()) {
-        return Err(anyhow::Error::new(Coded::new(
-            Code::ConfigInvalid,
-            format!("unsafe git ref '{r}'"),
-        )));
-    }
-    Ok(())
-}
-
-fn acquire_source(
-    source: &str,
-    git_ref: Option<&str>,
-    env: &Env,
-) -> anyhow::Result<AcquiredSource> {
-    if let Some(r) = git_ref
-        && !r.is_empty()
-    {
-        validate_git_ref(r)?;
-    }
-
-    let local_path = expand_home(source, &env.home);
-    if local_path.is_dir() {
-        if git_ref.is_some_and(|r| !r.is_empty()) {
-            return Err(anyhow::Error::new(Coded::new(
-                Code::ConfigInvalid,
-                "cannot specify --ref for a local directory source",
-            )));
-        }
-        let canon = canonical_or_clean(&local_path);
-        let commit = git_rev_parse_head(&canon).unwrap_or_default();
-        return Ok(AcquiredSource {
-            _temp: None,
-            scan_root: canon,
-            commit,
-        });
-    }
-
-    let (clone_url, effective_ref, subdir) = parse_remote_source(source, git_ref)?;
-    let temp_root = make_temp_dir("harsync-bundle")?;
-
-    let mut clone = Command::new("git");
-    clone.args([
-        "-c",
-        "core.hooksPath=/dev/null",
-        "clone",
-        "--depth",
-        "1",
-        &clone_url,
-        temp_root.to_str().context("non-utf8 temp path")?,
-    ]);
-    let status = clone
-        .status()
-        .with_context(|| format!("running git clone for {clone_url}"))?;
-    if !status.success() {
-        return Err(anyhow::Error::new(Coded::new(
-            Code::Other,
-            format!("git clone failed for {clone_url}"),
-        )));
-    }
-
-    if let Some(r) = effective_ref {
-        validate_git_ref(&r)?;
-        let fetch_ok = Command::new("git")
-            .current_dir(&temp_root)
-            .args([
-                "-c",
-                "core.hooksPath=/dev/null",
-                "fetch",
-                "--depth",
-                "1",
-                "origin",
-                &r,
-            ])
-            .status()
-            .is_ok_and(|s| s.success());
-        if !fetch_ok {
-            return Err(anyhow::Error::new(Coded::new(
-                Code::Other,
-                format!("git fetch failed for ref '{r}'"),
-            )));
-        }
-        let co_ok = Command::new("git")
-            .current_dir(&temp_root)
-            .args([
-                "-c",
-                "core.hooksPath=/dev/null",
-                "checkout",
-                "--detach",
-                "FETCH_HEAD",
-            ])
-            .status()
-            .is_ok_and(|s| s.success());
-        if !co_ok {
-            return Err(anyhow::Error::new(Coded::new(
-                Code::Other,
-                format!("git checkout failed for ref '{r}'"),
-            )));
-        }
-    }
-
-    let commit = git_rev_parse_head(&temp_root).unwrap_or_default();
-    let scan_root = match subdir {
-        Some(sub) => {
-            let joined = temp_root.join(sub);
-            ensure_inside_root(&temp_root, &joined)?;
-            joined
-        }
-        None => temp_root.clone(),
-    };
-
-    Ok(AcquiredSource {
-        _temp: Some(TempDirGuard(temp_root)),
-        scan_root,
-        commit,
-    })
-}
-
-fn parse_remote_source(
-    source: &str,
-    explicit_ref: Option<&str>,
-) -> anyhow::Result<(String, Option<String>, Option<String>)> {
-    if let Some(rest) = source.strip_prefix("https://github.com/")
-        && let Some((repo_part, tree_rest)) = rest.split_once("/tree/")
-    {
-        let mut parts = tree_rest.splitn(2, '/');
-        let tree_ref = parts.next().unwrap_or("").to_string();
-        let subdir = parts.next().filter(|s| !s.is_empty()).map(str::to_string);
-        let url = format!("https://github.com/{repo_part}.git");
-        let chosen_ref = explicit_ref
-            .filter(|r| !r.is_empty())
-            .map(str::to_string)
-            .or(Some(tree_ref));
-        return Ok((url, chosen_ref, subdir));
-    }
-
-    Ok((
-        remote_git_url(source),
-        explicit_ref.filter(|r| !r.is_empty()).map(str::to_string),
-        None,
-    ))
-}
-
-fn git_rev_parse_head(dir: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!sha.is_empty()).then_some(sha)
-}
-
-fn git_ls_remote_head(url: &str) -> anyhow::Result<Option<String>> {
-    let out = Command::new("git")
-        .args(["-c", "core.hooksPath=/dev/null", "ls-remote", url, "HEAD"])
-        .output()
-        .with_context(|| format!("running git ls-remote {url}"))?;
-    if !out.status.success() {
-        return Ok(None);
-    }
-    let line = String::from_utf8_lossy(&out.stdout);
-    Ok(line
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().next())
-        .map(str::to_string))
-}
-
-fn make_temp_dir(prefix: &str) -> anyhow::Result<PathBuf> {
-    let base = std::env::temp_dir();
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    for attempt in 0..64u32 {
-        let candidate = base.join(format!("{prefix}-{pid}-{nanos}-{attempt}"));
-        if fs::create_dir(&candidate).is_ok() {
-            return Ok(candidate);
-        }
-    }
-    anyhow::bail!("could not create temporary bundle directory")
 }
 
 // --- Agent Plugins spec discovery ---
@@ -1751,103 +899,6 @@ fn ensure_inside_root(root: &Path, candidate: &Path) -> anyhow::Result<()> {
     )))
 }
 
-/// Safely copies a skill directory while rejecting symlinks that escape the
-/// skill root, `.git` directories, and special files.
-fn copy_skill_dir(src_root: &Path, dest_root: &Path) -> anyhow::Result<()> {
-    ensure_inside_root(src_root, src_root)?;
-    copy_dir_recursive(src_root, src_root, dest_root)
-}
-
-fn copy_dir_recursive(root: &Path, cur_src: &Path, cur_dest: &Path) -> anyhow::Result<()> {
-    fs::create_dir_all(cur_dest).with_context(|| format!("creating {}", cur_dest.display()))?;
-    for entry in fs::read_dir(cur_src).with_context(|| format!("reading {}", cur_src.display()))? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name == ".git" {
-            continue;
-        }
-        let src_path = entry.path();
-        let dest_path = cur_dest.join(&name);
-        let lmeta = fs::symlink_metadata(&src_path)?;
-        if lmeta.file_type().is_symlink() {
-            ensure_inside_root(root, &src_path)?;
-            let target_meta = fs::metadata(&src_path)?;
-            if target_meta.is_file() {
-                fs::copy(&src_path, &dest_path)?;
-            } else if target_meta.is_dir() {
-                copy_dir_recursive(root, &src_path, &dest_path)?;
-            }
-        } else if lmeta.file_type().is_dir() {
-            copy_dir_recursive(root, &src_path, &dest_path)?;
-        } else if lmeta.file_type().is_file() {
-            fs::copy(&src_path, &dest_path)?;
-        }
-    }
-    Ok(())
-}
-
-/// Computes deterministic per-file SHA-256 hashes inside a skill directory.
-pub fn compute_dir_file_hashes(root: &Path) -> anyhow::Result<BTreeMap<String, String>> {
-    let mut out = BTreeMap::new();
-    collect_hashes(root, root, &mut out)?;
-    Ok(out)
-}
-
-fn collect_hashes(
-    root: &Path,
-    cur: &Path,
-    out: &mut BTreeMap<String, String>,
-) -> anyhow::Result<()> {
-    let mut entries: Vec<_> = fs::read_dir(cur)?.filter_map(Result::ok).collect();
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        if entry.file_name() == ".git" {
-            continue;
-        }
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_dir() {
-            collect_hashes(root, &path, out)?;
-        } else if meta.file_type().is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let bytes = fs::read(&path)?;
-            out.insert(rel, format!("sha256:{}", sha256_hex(&bytes)));
-        }
-    }
-    Ok(())
-}
-
-/// Compares two per-file hash maps while ignoring an optional `sha256:` prefix
-/// so legacy unprefixed records compare equal to prefixed `sha256:` digests.
-fn file_hashes_equal(a: &BTreeMap<String, String>, b: &BTreeMap<String, String>) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().all(|(k, va)| {
-        b.get(k).is_some_and(|vb| {
-            va.strip_prefix("sha256:").unwrap_or(va) == vb.strip_prefix("sha256:").unwrap_or(vb)
-        })
-    })
-}
-
-fn prune_empty_parents(mut dir: Option<&Path>, stop_at: &Path) {
-    let stop = lexical_clean(stop_at);
-    while let Some(d) = dir {
-        let clean = lexical_clean(d);
-        if clean == stop || !clean.starts_with(&stop) {
-            break;
-        }
-        if fs::remove_dir(&clean).is_err() {
-            break;
-        }
-        dir = d.parent();
-    }
-}
-
 fn parse_frontmatter_field(skill_md: &Path, key: &str) -> Option<String> {
     let content = fs::read_to_string(skill_md).ok()?;
     let mut lines = content.lines();
@@ -1873,6 +924,9 @@ fn parse_frontmatter_field(skill_md: &Path, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
+    use crate::lockfile::LockfileSet;
+    use crate::state::State;
 
     fn make_plugin_repo(root: &Path) {
         // Marketplace catalog pointing to starter and vendor-only.
@@ -1978,66 +1032,6 @@ mod tests {
     }
 
     #[test]
-    fn can_skip_fetch_requires_unchanged_selection_fingerprint() {
-        let cfg = Config::parse(
-            r#"
-[bundles.starter]
-source = "https://github.com/example/agent-plugins.git"
-plugin = "starter"
-skills = ["code-review"]
-"#,
-        )
-        .unwrap();
-        let bundle = &cfg.bundles["starter"];
-        let prev = BundleRecord {
-            commit: "abc123".into(),
-            version: "1.4.0".into(),
-            plugin_path: "plugins/starter".into(),
-            known_skills: vec!["code-review".into()],
-            known_mcps: vec![],
-            skills: BTreeMap::new(),
-            mcps: BTreeMap::new(),
-            selection: selection_fingerprint(bundle),
-        };
-
-        assert!(can_skip_fetch(
-            bundle,
-            &prev,
-            Some("abc123"),
-            false,
-            false,
-            None,
-            false
-        ));
-
-        // Adding a skill to skills invalidates the fast path.
-        let mut edited = bundle.clone();
-        edited.skills = vec!["code-review".into(), "release-notes".into()];
-        assert!(!can_skip_fetch(
-            &edited,
-            &prev,
-            Some("abc123"),
-            false,
-            false,
-            None,
-            false
-        ));
-
-        // Empty selection fingerprint also forces a full check.
-        let mut legacy = prev.clone();
-        legacy.selection.clear();
-        assert!(!can_skip_fetch(
-            bundle,
-            &legacy,
-            Some("abc123"),
-            false,
-            false,
-            None,
-            false
-        ));
-    }
-
-    #[test]
     fn bundle_locks_mcp_definitions_without_mutating_config_and_rejects_user_collision() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
@@ -2069,13 +1063,10 @@ targets = ["claude"]
         let mut state = State::default();
 
         // First unpack installs code-review and locks docs into LockfileSet (never touching cfg.mcp).
-        let bundle = cfg.bundles["starter"].clone();
-        let r1 = sync_bundle(
-            "starter", &bundle, &cfg, &mut locks, &mut state, &env, false, false,
-        )
-        .unwrap();
+        let r1 = update_bundles(&[], &cfg, &mut locks, &mut state, &env, false, false).unwrap();
         assert!(
-            r1.items
+            r1[0]
+                .items
                 .iter()
                 .all(|i| i.action == BundleItemAction::Install)
         );
@@ -2089,12 +1080,10 @@ targets = ["claude"]
         );
 
         // Second run sees both items UpToDate.
-        let r2 = sync_bundle(
-            "starter", &bundle, &cfg, &mut locks, &mut state, &env, false, false,
-        )
-        .unwrap();
+        let r2 = update_bundles(&[], &cfg, &mut locks, &mut state, &env, false, false).unwrap();
         assert!(
-            r2.items
+            r2[0]
+                .items
                 .iter()
                 .all(|i| i.action == BundleItemAction::UpToDate)
         );
@@ -2108,10 +1097,8 @@ targets = ["claude"]
                 ..Default::default()
             },
         );
-        let err = sync_bundle(
-            "starter", &bundle, &colliding, &mut locks, &mut state, &env, true, false,
-        )
-        .unwrap_err();
+        let err =
+            update_bundles(&[], &colliding, &mut locks, &mut state, &env, true, false).unwrap_err();
         assert_eq!(crate::classify(&err).0, Code::ConfigInvalid);
     }
 
@@ -2143,11 +1130,7 @@ skills = ["*"]
         let mut locks = LockfileSet::default();
         let mut state = State::default();
 
-        let b = cfg.bundles["starter"].clone();
-        sync_bundle(
-            "starter", &b, &cfg, &mut locks, &mut state, &env, false, false,
-        )
-        .unwrap();
+        update_bundles(&[], &cfg, &mut locks, &mut state, &env, false, false).unwrap();
         assert!(home.join(".agents/skills/code-review/SKILL.md").is_file());
         assert!(home.join(".agents/skills/release-notes/SKILL.md").is_file());
 
@@ -2158,51 +1141,15 @@ skills = ["*"]
             "---\nname: changelog\n---\n",
         )
         .unwrap();
-        sync_bundle(
-            "starter", &b, &cfg, &mut locks, &mut state, &env, false, false,
-        )
-        .unwrap();
+        update_bundles(&[], &cfg, &mut locks, &mut state, &env, false, false).unwrap();
         assert!(home.join(".agents/skills/changelog/SKILL.md").is_file());
 
         // Explicitly including unportable `${PLUGIN_ROOT}` MCP server fails cleanly.
-        let mut bad_bundle = b;
+        let mut bad = cfg.clone();
+        let bad_bundle = bad.bundles.get_mut("starter").unwrap();
         bad_bundle.mcp = vec!["unportable".into()];
         bad_bundle.targets = Some(vec!["claude".into()]);
-        assert!(
-            sync_bundle(
-                "starter",
-                &bad_bundle,
-                &cfg,
-                &mut locks,
-                &mut state,
-                &env,
-                true,
-                false
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn dir_file_hashes_use_sha256_prefix_and_compare_equal_to_legacy_unprefixed() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("skill");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("troubleshooting-credentials.md"), "example doc").unwrap();
-
-        let hashes = compute_dir_file_hashes(&dir).unwrap();
-        let digest = &hashes["troubleshooting-credentials.md"];
-        assert!(
-            digest.starts_with("sha256:"),
-            "expected sha256: prefix, got {digest}"
-        );
-
-        let mut legacy = BTreeMap::new();
-        legacy.insert(
-            "troubleshooting-credentials.md".to_string(),
-            digest.strip_prefix("sha256:").unwrap().to_string(),
-        );
-        assert!(file_hashes_equal(&hashes, &legacy));
+        assert!(update_bundles(&[], &bad, &mut locks, &mut state, &env, true, false).is_err());
     }
 
     #[test]
@@ -2250,19 +1197,9 @@ skills = ["cost-estimator"]
         let mut locks = LockfileSet::load_for_config(&cfg).unwrap();
         let mut state = State::default();
 
-        let report = sync_bundle(
-            "pricing",
-            &cfg.bundles["pricing"],
-            &cfg,
-            &mut locks,
-            &mut state,
-            &env,
-            false,
-            false,
-        )
-        .unwrap();
-        assert_eq!(report.items.len(), 1);
-        assert_eq!(report.items[0].name, "cost-estimator");
+        let report = update_bundles(&[], &cfg, &mut locks, &mut state, &env, false, false).unwrap();
+        assert_eq!(report[0].items.len(), 1);
+        assert_eq!(report[0].items[0].name, "cost-estimator");
         assert!(
             home.join(".agents/skills/cost-estimator/SKILL.md")
                 .is_file()
@@ -2286,5 +1223,101 @@ skills = ["cost-estimator"]
         let removed = remove_bundle("pricing", &cfg, &mut locks, &mut state, &env, false).unwrap();
         assert_eq!(removed.len(), 1);
         assert!(!home.join(".agents/skills/cost-estimator").exists());
+    }
+
+    /// A home with a local `pack` bundle of one skill, `alpha`.
+    fn pack_home(extra: &str) -> (tempfile::TempDir, Config, Env) {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_path_buf();
+        fs::create_dir_all(home.join("skills")).unwrap();
+        fs::create_dir_all(home.join("pack/alpha")).unwrap();
+        fs::write(home.join("pack/alpha/SKILL.md"), "v1").unwrap();
+        let cfg = Config::parse(&format!(
+            "[skills]\nsource = \"~/skills\"\n[bundles.pack]\nsource = \"~/pack\"\npath = \".\"\nskills = [\"*\"]\n{extra}"
+        ))
+        .unwrap();
+        let env = Env::isolated(&home);
+        (tmp, cfg, env)
+    }
+
+    #[test]
+    fn a_skill_the_bundle_did_not_install_blocks_the_update() {
+        let (tmp, cfg, env) = pack_home("");
+        let mine = tmp.path().join("skills/alpha");
+        fs::create_dir_all(&mine).unwrap();
+        fs::write(mine.join("SKILL.md"), "my own").unwrap();
+        // A second skill proves nothing is written before the conflict is found.
+        fs::create_dir_all(tmp.path().join("pack/aaa")).unwrap();
+        fs::write(tmp.path().join("pack/aaa/SKILL.md"), "v1").unwrap();
+        let (mut locks, mut state) = (LockfileSet::default(), State::default());
+
+        let err =
+            update_bundles(&[], &cfg, &mut locks, &mut state, &env, false, false).unwrap_err();
+        assert_eq!(crate::classify(&err).0, Code::Conflict);
+        assert_eq!(fs::read_to_string(mine.join("SKILL.md")).unwrap(), "my own");
+        assert!(!tmp.path().join("skills/aaa").exists());
+        assert!(state.bundles.is_empty());
+
+        update_bundles(&[], &cfg, &mut locks, &mut state, &env, false, true).unwrap();
+        assert_eq!(fs::read_to_string(mine.join("SKILL.md")).unwrap(), "v1");
+    }
+
+    #[test]
+    fn the_lockfile_vouches_for_skills_when_state_is_missing() {
+        let (tmp, cfg, env) = pack_home("");
+        let skill = tmp.path().join("skills/alpha/SKILL.md");
+        let (mut locks, mut state) = (LockfileSet::default(), State::default());
+        update_bundles(&[], &cfg, &mut locks, &mut state, &env, false, false).unwrap();
+
+        // Upstream moved on: an untouched skill updates, an edited one is kept.
+        fs::write(tmp.path().join("pack/alpha/SKILL.md"), "v2").unwrap();
+        for (content, action, after) in [
+            ("v1", BundleItemAction::Update, "v2"),
+            ("edited", BundleItemAction::Modified, "edited"),
+        ] {
+            fs::write(&skill, content).unwrap();
+            let report = update_bundles(
+                &[],
+                &cfg,
+                &mut locks.clone(),
+                &mut State::default(),
+                &env,
+                false,
+                false,
+            )
+            .unwrap();
+            assert_eq!(report[0].items[0].action, action);
+            assert_eq!(fs::read_to_string(&skill).unwrap(), after);
+        }
+    }
+
+    #[test]
+    fn bundles_cannot_share_a_destination_or_install_onto_their_source() {
+        let (_tmp, cfg, env) =
+            pack_home("[bundles.twin]\nsource = \"~/pack\"\npath = \".\"\nskills = [\"alpha\"]\n");
+        let (mut locks, mut state) = (LockfileSet::default(), State::default());
+        let err =
+            update_bundles(&[], &cfg, &mut locks, &mut state, &env, false, false).unwrap_err();
+        assert!(err.to_string().contains("both install"), "{err}");
+        // Updating them one at a time does not get around it.
+        update_bundles(
+            &["pack".into()],
+            &cfg,
+            &mut locks,
+            &mut state,
+            &env,
+            false,
+            false,
+        )
+        .unwrap();
+        let twin = ["twin".to_string()];
+        assert!(update_bundles(&twin, &cfg, &mut locks, &mut state, &env, false, false).is_err());
+
+        let (tmp, mut own, env) = pack_home("");
+        own.skills.as_mut().unwrap().source = "~/pack".into();
+        let (mut locks, mut state) = (LockfileSet::default(), State::default());
+        assert!(update_bundles(&[], &own, &mut locks, &mut state, &env, false, true).is_err());
+        assert!(tmp.path().join("pack/alpha/SKILL.md").is_file());
+        assert!(state.bundles.is_empty());
     }
 }

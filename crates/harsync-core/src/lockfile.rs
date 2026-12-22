@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -119,6 +119,22 @@ impl Lockfile {
                 .with("path", path.display().to_string()),
             ));
         }
+        // These become paths below the skills root, and the file may come from a
+        // repository, so an entry must not lead anywhere else.
+        for (name, bundle) in &lock.bundles {
+            if let Some(rel) = bundle.skills.keys().find(|rel| !is_plain_relative(rel)) {
+                return Err(anyhow::Error::new(
+                    Coded::new(
+                        Code::ConfigInvalid,
+                        format!(
+                            "lockfile {}: bundle '{name}' has unsafe skill path '{rel}'",
+                            path.display()
+                        ),
+                    )
+                    .with("path", path.display().to_string()),
+                ));
+            }
+        }
         Ok(lock)
     }
 
@@ -138,8 +154,18 @@ impl Lockfile {
             "# Managed by harsync bundle update. Track this file alongside config.toml.\n\n";
         let body = toml::to_string_pretty(self).context("serializing harsync.lock")?;
         let rendered = format!("{header}{body}");
+        if fs::read(path).is_ok_and(|current| current == rendered.as_bytes()) {
+            return Ok(());
+        }
         atomic_write(path, rendered.as_bytes(), Access::Shared)
     }
+}
+
+fn is_plain_relative(path: &str) -> bool {
+    !path.is_empty()
+        && Path::new(&path.replace('\\', "/"))
+            .components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
 }
 
 /// Collection of lockfiles loaded alongside the root config and any scope files.
@@ -513,5 +539,21 @@ options.opencode = { protocol = "2026-07-28" }
         let err = resolve_effective_mcp_servers(&colliding, &loaded).unwrap_err();
         assert_eq!(crate::classify(&err).0, Code::ConfigInvalid);
         assert!(format!("{err:#}").contains("bundle:pack"));
+    }
+
+    #[test]
+    fn a_lockfile_cannot_name_skills_outside_the_skills_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("harsync.lock");
+        for (rel, ok) in [("tools/a", true), ("../../a", false), ("/a", false)] {
+            fs::write(
+                &path,
+                format!(
+                    "version = 1\n[bundles.x]\nsource = \"o/r\"\n[bundles.x.skills.\"{rel}\"]\n"
+                ),
+            )
+            .unwrap();
+            assert_eq!(Lockfile::load(&path).is_ok(), ok, "{rel}");
+        }
     }
 }

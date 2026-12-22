@@ -4,7 +4,7 @@
 
 use std::fs;
 
-use harsync_core::bundles::{discover_source, remove_bundle, sync_bundle};
+use harsync_core::bundles::{discover_source, remove_bundle, update_bundles};
 use harsync_core::config::{Config, McpTransport};
 use harsync_core::lockfile::{LockfileSet, resolve_effective_mcp_servers};
 use harsync_core::paths::Env;
@@ -97,17 +97,7 @@ mcp = ["remote-docs"]
     let mut locks = LockfileSet::load_for_config(&cfg).unwrap();
     let mut state = State::default();
 
-    sync_bundle(
-        "single-pack",
-        &cfg.bundles["single-pack"],
-        &cfg,
-        &mut locks,
-        &mut state,
-        &env,
-        false,
-        false,
-    )
-    .unwrap();
+    update_bundles(&[], &cfg, &mut locks, &mut state, &env, false, false).unwrap();
     locks.save_all().unwrap();
 
     assert!(home.join(".agents/skills/deploy-helper/SKILL.md").is_file());
@@ -200,18 +190,8 @@ skills = ["budget-helper"]
     let mut locks = LockfileSet::load_for_config(&cfg).unwrap();
     let mut state = State::default();
 
-    let report = sync_bundle(
-        "budget",
-        &cfg.bundles["budget"],
-        &cfg,
-        &mut locks,
-        &mut state,
-        &env,
-        false,
-        false,
-    )
-    .unwrap();
-    assert_eq!(report.items.len(), 1);
+    let report = update_bundles(&[], &cfg, &mut locks, &mut state, &env, false, false).unwrap();
+    assert_eq!(report[0].items.len(), 1);
     assert!(home.join(".agents/skills/budget-helper/SKILL.md").is_file());
 
     remove_bundle("budget", &cfg, &mut locks, &mut state, &env, false).unwrap();

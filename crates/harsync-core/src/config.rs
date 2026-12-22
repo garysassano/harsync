@@ -1161,6 +1161,9 @@ impl Config {
                     .with("bundle", name.as_str()),
                 ));
             }
+            if let Some(into) = bundle.into.as_deref() {
+                validate_bundle_relative_path(name, "into", into)?;
+            }
             if let Some(rel_path) = bundle.path.as_deref() {
                 if bundle.plugin.is_some() {
                     return Err(anyhow::Error::new(
@@ -1171,7 +1174,7 @@ impl Config {
                         .with("bundle", name.as_str()),
                     ));
                 }
-                validate_bundle_relative_path(name, rel_path)?;
+                validate_bundle_relative_path(name, "path", rel_path)?;
                 if !bundle.mcp.is_empty()
                     || !bundle.exclude_mcp.is_empty()
                     || bundle.targets.is_some()
@@ -1240,13 +1243,14 @@ impl Config {
     }
 }
 
-fn validate_bundle_relative_path(bundle_name: &str, raw: &str) -> anyhow::Result<()> {
+/// Checks that a bundle's `path` or `into` stays below the directory it is joined to.
+fn validate_bundle_relative_path(bundle_name: &str, field: &str, raw: &str) -> anyhow::Result<()> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('\\') {
         return Err(anyhow::Error::new(
             Coded::new(
                 Code::ConfigInvalid,
-                format!("bundles.{bundle_name}.path must be a non-empty relative path inside the repository"),
+                format!("bundles.{bundle_name}.{field} must be a non-empty relative path"),
             )
             .with("bundle", bundle_name),
         ));
@@ -1261,7 +1265,7 @@ fn validate_bundle_relative_path(bundle_name: &str, raw: &str) -> anyhow::Result
                     Coded::new(
                         Code::ConfigInvalid,
                         format!(
-                            "bundles.{bundle_name}.path '{raw}' must stay within the repository root"
+                            "bundles.{bundle_name}.{field} '{raw}' must not leave its parent directory"
                         ),
                     )
                     .with("bundle", bundle_name),
@@ -1826,5 +1830,21 @@ skills = ["cost-estimator"]
             published, rendered,
             "schema/config.schema.json is out of date; regenerate with HARSYNC_WRITE_SCHEMA=1 cargo test -p harsync-core --lib published_schema"
         );
+    }
+
+    #[test]
+    fn bundle_directories_cannot_leave_their_parent() {
+        let parse = |field: &str, value: &str| {
+            Config::parse(&format!(
+                "[bundles.pack]\nsource = \"o/r\"\nskills = [\"*\"]\n{field} = \"{value}\"\n"
+            ))
+        };
+        for field in ["path", "into"] {
+            assert!(parse(field, "tools/aws").is_ok());
+            for bad in ["", "/etc", "..", "a/../../b"] {
+                let err = parse(field, bad).unwrap_err();
+                assert!(err.to_string().contains(field), "{field} {bad}: {err}");
+            }
+        }
     }
 }
