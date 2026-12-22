@@ -462,7 +462,7 @@ pub fn build_status(
     let skills_source_count = plan
         .skills
         .as_ref()
-        .map_or(0, |sp| sp.discovery.skills.len());
+        .map_or(0, |sp| sp.sources.values().map(|d| d.skills.len()).sum());
 
     let mut skills_by_target: BTreeMap<String, String> = BTreeMap::new();
     if let Some(sp) = &plan.skills {
@@ -548,7 +548,7 @@ pub fn build_status(
 
     let mut harness_rows = Vec::new();
     for target in plan.resolution.targets.values() {
-        let skills_str = if config.skills.is_none() {
+        let skills_str = if config.skills_for_scope(&target.scope_id).is_none() {
             "-".to_string()
         } else if let Some(s) = skills_by_target.get(&target.name) {
             s.clone()
@@ -560,7 +560,7 @@ pub fn build_status(
             "0 synced".to_string()
         };
 
-        let instr_str = if config.instructions.is_none() {
+        let instr_str = if config.instructions_for_scope(&target.scope_id).is_none() {
             "-".to_string()
         } else if target.instructions_file.is_none() {
             "unsupported".to_string()

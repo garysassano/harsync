@@ -37,7 +37,7 @@ claude-work = { agent = "claude", config_dir = "~/.claude-work", skills = false,
 Each harness table supports these optional fields:
 
 - `agent` + `config_dir`: required together for an extra profile on an account-capable harness (`claude`, `codex`, `opencode`, `pi`, `omp`, `dsh`).
-- `skills`: defaults to smart auto-detection (`false` when the harness natively scans `[skills].source`, `true` otherwise). Set `skills = true` or `skills = false` to override explicitly.
+- `skills`: defaults to smart auto-detection (`false` when the harness natively scans `[skills].source`, `true` otherwise). Set `skills = true` or `skills = false` to override explicitly. A harness whose own skills directory is `[skills].source` never gets links, because it already reads every skill there.
 - `instructions`: defaults to `true` for harnesses that support a global instruction file.
 - `mcp`: defaults to `true` for harnesses that support native MCP configuration.
 

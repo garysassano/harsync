@@ -239,18 +239,7 @@ pub fn run_doctor(
 
     // 5. Skills diagnostics.
     if let Some(sp) = &plan.skills {
-        if !sp.discovery.source_dir.is_dir() {
-            findings.push(DoctorFinding {
-                severity: DoctorSeverity::Warning,
-                area: "skills".into(),
-                target: None,
-                message: format!(
-                    "skills source directory does not exist: {}",
-                    sp.discovery.source_dir.display()
-                ),
-            });
-        }
-        for warn in &sp.discovery.warnings {
+        for warn in sp.sources.values().flat_map(|d| &d.warnings) {
             let (sev, msg) = match warn {
                 SourceWarning::UnavailableSourceLink { name, reason } => (
                     DoctorSeverity::Warning,
