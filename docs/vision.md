@@ -2,12 +2,12 @@
 
 ## The problem
 
-AI coding harnesses — Claude Code, Codex, OpenCode, Antigravity CLI, Kiro CLI, Pi, OMP — each invent their own conventions for skills, global instruction files, MCP server configs, multi-account directories and plugin bundles.
+AI coding harnesses — Claude Code, Codex, OpenCode, Antigravity CLI, Kiro CLI, Pi, OMP, DeepSeek Harness — each invent their own conventions for skills, global instruction files, MCP server configs, profile directories and plugin bundles.
 
 - Skills live in `~/.claude/skills`, `~/.gemini/config/skills`, `~/.kiro/skills`, or are scanned automatically from `~/.agents/skills` and `~/.claude/skills` — sometimes with deduplication, sometimes not.
 - Global instructions are `CLAUDE.md` in one harness, `AGENTS.md` in another, and live under `steering/` in a third.
 - MCP configs span JSON (`mcpServers`), JSONC (`mcp.servers` with combined `command` arrays and `{env:VAR}`), and TOML (`[mcp_servers.<name>]` with `env_vars` and `bearer_token_env_var`).
-- Running a second account profile (`CLAUDE_CONFIG_DIR`) quietly breaks naive sync scripts that depend on the invoking shell.
+- Running a second profile (`CLAUDE_CONFIG_DIR`) quietly breaks naive sync scripts that depend on the invoking shell.
 
 ## The idea
 
@@ -25,4 +25,4 @@ Declare your skills source, global instruction file, profiles, MCP servers and A
 
 - Not a harness wrapper or launcher. Each harness runs natively with its own config files.
 - Not a web dashboard, plugin marketplace UI, or prompt-injection linter.
-- Not a secrets store. Static secrets live in environment variables or a dedicated store; `harsync` writes env-var references (`pass_env`, `{ from_env = "VAR" }`, `bearer_token_env`) and refuses plaintext credentials.
+- Not a secrets store. Static secrets live in environment variables or a dedicated store; `harsync` writes env-var references (`pass_env`, `{ from_env = "VAR" }`, `bearer_token_env`) refuses plaintext credentials in `env`, `headers`, URLs and options, and warns about ones in `args`.

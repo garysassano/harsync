@@ -612,24 +612,31 @@ fn render_string_map(
 }
 
 /// Returns whether a key name likely holds a credential and therefore requires `from_env`.
+///
+/// Names of files that hold one, such as `TOKEN_FILE`, do not count.
 pub fn is_sensitive_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    for needle in [
-        "token",
-        "secret",
-        "password",
-        "passwd",
-        "apikey",
-        "api_key",
-        "api-key",
-        "authorization",
-        "credential",
-    ] {
-        if lower.contains(needle) {
-            return true;
-        }
-    }
-    false
+    let name = key.to_ascii_lowercase().replace('-', "_");
+    let names_a_file = ["_file", "_path", "_dir"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix));
+    !names_a_file
+        && [
+            "token",
+            "secret",
+            "password",
+            "passwd",
+            "passphrase",
+            "apikey",
+            "api_key",
+            "private_key",
+            "privatekey",
+            "authorization",
+            "bearer",
+            "cookie",
+            "credential",
+        ]
+        .iter()
+        .any(|needle| name.contains(needle))
 }
 
 fn has_raw_interpolation(value: &str) -> bool {
@@ -961,5 +968,27 @@ command = "demo"
         );
         let merged = merge_with_unmanaged_fields("pi", Some(&pi_cur), &pi_want, &BTreeSet::new());
         assert_eq!(merged["enabled"], json!(false));
+    }
+
+    #[test]
+    fn sensitive_keys_cover_credentials_but_not_their_files() {
+        for key in [
+            "API_TOKEN",
+            "X-Api-Key",
+            "SSH_PRIVATE_KEY",
+            "KEY_PASSPHRASE",
+            "Cookie",
+            "Proxy-Authorization",
+        ] {
+            assert!(is_sensitive_key(key), "{key}");
+        }
+        for key in [
+            "TOKEN_FILE",
+            "GOOGLE_CREDENTIALS_PATH",
+            "LOG_LEVEL",
+            "KEYBOARD",
+        ] {
+            assert!(!is_sensitive_key(key), "{key}");
+        }
     }
 }

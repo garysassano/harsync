@@ -108,7 +108,7 @@ pub struct InstructionRecord {
 /// Ownership record for one managed MCP entry inside a native harness config file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpOwnershipRecord {
-    /// Target name (built-in harness or account name).
+    /// Target name (built-in harness or profile name).
     pub target: String,
     /// Canonical built-in agent format (e.g. `"claude"`), recorded so removed
     /// custom profiles can still be pruned cleanly.

@@ -263,8 +263,8 @@ pub fn canonical_name(name: &str) -> Option<&'static str> {
     find(name).map(|spec| spec.name)
 }
 
-/// Returns whether a built-in harness supports `[accounts.<name>]` targets.
-pub fn supports_accounts(name: &str) -> bool {
+/// Returns whether a built-in harness supports extra profiles.
+pub fn supports_profiles(name: &str) -> bool {
     find(name).is_some_and(|spec| spec.config_dir.is_some())
 }
 
@@ -308,12 +308,12 @@ mod tests {
     #[test]
     fn account_capable_harnesses_match_registry() {
         for name in ["claude", "codex", "opencode", "pi", "omp", "dsh"] {
-            assert!(supports_accounts(name), "{name} should support accounts");
+            assert!(supports_profiles(name), "{name} should support profiles");
         }
         for name in ["antigravity", "kiro"] {
             assert!(
-                !supports_accounts(name),
-                "{name} should not support accounts"
+                !supports_profiles(name),
+                "{name} should not support profiles"
             );
         }
     }
