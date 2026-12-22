@@ -7,7 +7,7 @@
 //! - profile-shell shadowing immunity (`CLAUDE_CONFIG_DIR` matching a declared profile),
 //! - undeclared environment-redirect diagnostics,
 //! - OpenCode `.jsonc`/`.json` consolidation rules,
-//! - Pi vs. OMP `PI_CODING_AGENT_DIR` overlap protection.
+//! - Protection against two targets sharing one native file.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -226,8 +226,8 @@ pub fn resolve_targets(config: &Config, env: &Env) -> anyhow::Result<Resolution>
         targets.insert(name.to_string(), resolved);
     }
 
-    // 3. Enforce Pi vs OMP overlap guard when both are declared and active.
-    check_pi_omp_overlap(&targets)?;
+    // 3. No two targets may fight over one file.
+    check_shared_destinations(&targets)?;
 
     Ok(Resolution { targets, notices })
 }
@@ -578,42 +578,56 @@ pub fn resolve_opencode_jsonc_path(dir: &Path) -> anyhow::Result<PathBuf> {
     }
 }
 
-fn check_pi_omp_overlap(targets: &BTreeMap<String, ResolvedTarget>) -> anyhow::Result<()> {
-    let pi = targets.values().find(|t| !t.is_profile && t.agent == "pi");
-    let omp = targets.values().find(|t| !t.is_profile && t.agent == "omp");
+/// Refuses two harnesses that would keep overwriting each other's files, for
+/// example `pi` and `omp` when both follow `PI_CODING_AGENT_DIR`.
+///
+/// An MCP file always belongs to one harness. A skills directory or an
+/// instructions file can be shared within a scope, where both get the same
+/// content.
+fn check_shared_destinations(targets: &BTreeMap<String, ResolvedTarget>) -> anyhow::Result<()> {
+    let all: Vec<&ResolvedTarget> = targets.values().collect();
+    for (i, a) in all.iter().enumerate() {
+        for b in &all[i + 1..] {
+            let same_source = a.scope_id == b.scope_id;
+            let mcp = match (&a.mcp_file, &b.mcp_file) {
+                (Some(x), Some(y)) if a.mcp_enabled && b.mcp_enabled => Some((x, y)),
+                _ => None,
+            };
+            let instructions = match (&a.instructions_file, &b.instructions_file) {
+                (Some(x), Some(y))
+                    if a.instructions_enabled && b.instructions_enabled && !same_source =>
+                {
+                    Some((x, y))
+                }
+                _ => None,
+            };
+            let skills = (a.skills_enabled && b.skills_enabled && !same_source)
+                .then_some((&a.skills_dir, &b.skills_dir));
 
-    if let (Some(pi), Some(omp)) = (pi, omp) {
-        if pi.mcp_enabled
-            && omp.mcp_enabled
-            && let (Some(pi_mcp), Some(omp_mcp)) = (&pi.mcp_file, &omp.mcp_file)
-            && same_path(pi_mcp, omp_mcp)
-        {
-            return Err(anyhow::Error::new(
-                Coded::new(
-                    Code::EnvOverlap,
-                    format!(
-                        "pi and omp MCP destinations overlap at {}; use separate config directories",
-                        pi_mcp.display()
-                    ),
-                )
-                .with("path", pi_mcp.display().to_string()),
-            ));
-        }
-
-        if pi.skills_enabled && omp.skills_enabled && same_path(&pi.skills_dir, &omp.skills_dir) {
-            return Err(anyhow::Error::new(
-                Coded::new(
-                    Code::EnvOverlap,
-                    format!(
-                        "pi and omp skills destinations overlap at {}; use separate config directories",
-                        pi.skills_dir.display()
-                    ),
-                )
-                .with("path", pi.skills_dir.display().to_string()),
-            ));
+            for (what, pair) in [
+                ("MCP config", mcp),
+                ("instructions", instructions),
+                ("skills", skills),
+            ] {
+                if let Some((path, other)) = pair
+                    && same_path(path, other)
+                {
+                    return Err(anyhow::Error::new(
+                        Coded::new(
+                            Code::EnvOverlap,
+                            format!(
+                                "harnesses '{}' and '{}' share the same {what} path {}; use separate config directories",
+                                a.name,
+                                b.name,
+                                path.display()
+                            ),
+                        )
+                        .with("path", path.display().to_string()),
+                    ));
+                }
+            }
         }
     }
-
     Ok(())
 }
 
@@ -891,5 +905,21 @@ config_dir = "~/.dsh-work"
             [EnvNotice::ShadowedByProfile { env_var, agent, profile, .. }]
                 if env_var == "DSH_HOME" && agent == "dsh" && profile == "dsh-work"
         ));
+    }
+
+    #[test]
+    fn a_profile_cannot_take_over_another_harness_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = Env::isolated(tmp.path());
+        let resolve = |mcp: bool| {
+            let cfg = Config::parse(&format!(
+                "[harnesses]\nomp = true\nwork = {{ agent = \"pi\", config_dir = \"~/.omp/agent\", mcp = {mcp} }}\n"
+            ))
+            .unwrap();
+            resolve_targets(&cfg, &env)
+        };
+        let err = resolve(true).unwrap_err();
+        assert_eq!(crate::classify(&err).0, Code::EnvOverlap);
+        assert!(resolve(false).is_ok());
     }
 }

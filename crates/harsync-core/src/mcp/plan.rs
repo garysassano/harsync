@@ -1,6 +1,5 @@
 //! Pure read-only MCP sync planner: desired-state ownership state machine,
-//! conflict detection, per-entry resolutions, parked entries, and optimistic
-//! section-digest revisions.
+//! conflict detection, per-entry resolutions and parked entries.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -14,11 +13,11 @@ use crate::config::Config;
 use crate::harnesses;
 use crate::lockfile::{EffectiveMcpServer, LockfileSet, resolve_effective_mcp_servers};
 use crate::mcp::render::{
-    canonical_value_hash, managed_entry_hash, merge_with_unmanaged_fields, pi_server_key,
-    render_entry,
+    RenderedEntry, canonical_value_hash, managed_entry_hash, merge_with_unmanaged_fields,
+    pi_server_key, render_entry,
 };
 use crate::mcp::{NativeDoc, NativeEdits, NativeEntry, parse_native};
-use crate::paths::{same_path, sha256_hex};
+use crate::paths::same_path;
 use crate::resolve::{EnvNotice, Resolution, ResolvedTarget};
 use crate::state::{McpOwnershipRecord, State, mcp_entry_key};
 use crate::{Code, Coded};
@@ -36,7 +35,7 @@ pub enum ResolveAction {
 /// Parsed per-entry conflict resolution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolutionSpec {
-    /// Target name (harness or account).
+    /// Target name (harness or profile).
     pub target: String,
     /// MCP server name.
     pub name: String,
@@ -98,7 +97,7 @@ pub enum McpChangeKind {
 /// Planned change record for one MCP server on one target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct McpEntryPlan {
-    /// Target name (harness or account).
+    /// Target name (harness or profile).
     pub target: String,
     /// Canonical harness name.
     pub agent: String,
@@ -117,7 +116,7 @@ pub struct McpEntryPlan {
 }
 
 /// Notice for an owned MCP entry whose native path no longer resolves under the
-/// current home or declared accounts (left untouched on disk and in `state.json`).
+/// current home or declared profiles (left untouched on disk and in `state.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ParkedNotice {
     /// Target recorded in ownership ledger.
@@ -154,11 +153,6 @@ impl McpFilePlan {
     pub fn writes_file(&self) -> bool {
         !self.edits.entries.is_empty() || !self.edits.remove_legacy.is_empty()
     }
-
-    /// Returns true if this file updates `state.mcp` (even without writing the native file, e.g. Adopt).
-    pub fn updates_state(&self) -> bool {
-        !self.next_ownership.is_empty()
-    }
 }
 
 /// Complete read-only MCP sync plan.
@@ -168,10 +162,8 @@ pub struct McpPlan {
     pub changes: Vec<McpEntryPlan>,
     /// Per-file write plans.
     pub files: Vec<McpFilePlan>,
-    /// Owned entries parked because their home/account no longer resolves.
+    /// Owned entries parked because their home or profile no longer resolves.
     pub parked: Vec<ParkedNotice>,
-    /// Optimistic revision digest across all planned native server sections.
-    pub revision: String,
 }
 
 impl McpPlan {
@@ -182,11 +174,28 @@ impl McpPlan {
             .any(|c| c.kind == McpChangeKind::Conflict)
     }
 
-    /// Returns true if applying this plan will mutate any native file or state record.
-    pub fn has_changes(&self) -> bool {
-        self.files
+    /// Fails with [`Code::Conflict`], naming every conflicting entry, unless this
+    /// plan can be applied.
+    pub fn ensure_no_conflicts(&self) -> anyhow::Result<()> {
+        let conflicting: Vec<String> = self
+            .changes
             .iter()
-            .any(|f| f.writes_file() || f.updates_state())
+            .filter(|c| c.kind == McpChangeKind::Conflict)
+            .map(|c| format!("{}:{}", c.target, c.name))
+            .collect();
+        if conflicting.is_empty() {
+            return Ok(());
+        }
+        Err(anyhow::Error::new(
+            Coded::new(
+                Code::Conflict,
+                format!(
+                    "MCP sync blocked by conflict(s): {}; inspect `harsync diff` and pass --resolve <target>:<name>=replace",
+                    conflicting.join(", ")
+                ),
+            )
+            .with("conflicts", conflicting),
+        ))
     }
 }
 
@@ -253,10 +262,7 @@ pub fn plan_mcp_with_servers(
     let mut used_resolutions: BTreeSet<(String, String)> = BTreeSet::new();
 
     // 1. Group desired rendered servers by resolved target.
-    let mut desired_by_target: BTreeMap<
-        String,
-        BTreeMap<String, crate::mcp::render::RenderedEntry>,
-    > = BTreeMap::new();
+    let mut desired_by_target: BTreeMap<String, BTreeMap<String, RenderedEntry>> = BTreeMap::new();
     let mut pi_keys_by_target: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
 
     for (server_name, eff) in servers {
@@ -301,143 +307,112 @@ pub fn plan_mcp_with_servers(
         }
     }
 
-    // 2. Partition existing ledger records into active (path resolves to a current
-    //    target), detached (harness disabled or removed from [harnesses] without an
-    //    env redirect, whose owned entries should be pruned cleanly), or parked
-    //    (home redirected by an undeclared env var, or unknown removed profile).
+    // 2. Sort recorded entries by where they live: in a current target's file,
+    //    in a file harsync should leave (the harness was disabled or removed, or
+    //    its profile moved), or in one that only this shell's environment hides,
+    //    which stays parked.
     let mut owned_by_target: BTreeMap<String, BTreeMap<String, McpOwnershipRecord>> =
         BTreeMap::new();
-    let mut detached_targets: BTreeMap<String, ResolvedTarget> = BTreeMap::new();
+    let mut detached: BTreeMap<(String, PathBuf), DetachedFile> = BTreeMap::new();
     let mut parked = Vec::new();
 
     for rec in state.mcp.values() {
-        let rec_path = Path::new(&rec.path);
-        let matching_target = find_target_for_mcp_path(resolution, rec_path);
-        if let Some(target) = matching_target {
+        let path = PathBuf::from(&rec.path);
+        if let Some(target) = find_target_for_mcp_path(resolution, &path) {
             owned_by_target
                 .entry(target.name.clone())
                 .or_default()
                 .insert(rec.name.clone(), rec.clone());
-        } else if !resolution.targets.contains_key(&rec.target)
-            && resolution.undeclared_redirect(&rec.target).is_none()
-            && let Some(spec) = infer_detached_agent(rec, config)
-        {
-            detached_targets
-                .entry(rec.target.clone())
-                .or_insert_with(|| ResolvedTarget {
-                    name: rec.target.clone(),
-                    agent: spec.name.to_string(),
-                    scope_id: crate::config::ROOT_SCOPE.to_string(),
-                    is_profile: false,
-                    config_dir: None,
-                    skills_dir: PathBuf::new(),
-                    skills_enabled: false,
-                    skills_auto_scanned: false,
-                    scan_paths: Vec::new(),
-                    instructions_file: None,
-                    instructions_enabled: false,
-                    mcp_file: Some(rec_path.to_path_buf()),
-                    mcp_enabled: false,
-                    mcp_format: spec.mcp.map(|m| m.format),
-                });
-            owned_by_target
-                .entry(rec.target.clone())
-                .or_default()
-                .insert(rec.name.clone(), rec.clone());
-        } else {
-            let reason = build_parked_reason(rec, resolution);
-            parked.push(ParkedNotice {
+            continue;
+        }
+        let left_by_config = match resolution.get(&rec.target) {
+            Some(target) => target.is_profile,
+            None => resolution.undeclared_redirect(&rec.target).is_none(),
+        };
+        match infer_detached_agent(rec, config) {
+            Some(spec) if left_by_config => {
+                detached
+                    .entry((rec.target.clone(), path))
+                    .or_insert_with(|| DetachedFile {
+                        agent: spec.name,
+                        owned: BTreeMap::new(),
+                    })
+                    .owned
+                    .insert(rec.name.clone(), rec.clone());
+            }
+            _ => parked.push(ParkedNotice {
                 target: rec.target.clone(),
                 name: rec.name.clone(),
-                path: PathBuf::from(&rec.path),
-                reason,
-            });
+                reason: build_parked_reason(rec, resolution),
+                path,
+            }),
         }
     }
 
-    // 3. Plan every target that either has desired servers or owned entries to prune.
-    let mut all_targets = BTreeSet::new();
-    all_targets.extend(desired_by_target.keys().cloned());
-    all_targets.extend(owned_by_target.keys().cloned());
-
+    // 3. Plan every file that has desired servers or recorded entries.
     let mut changes = Vec::new();
     let mut files = Vec::new();
-    let mut rev_input = String::new();
-
-    for target_name in all_targets {
-        let target = resolution
-            .get(&target_name)
-            .or_else(|| detached_targets.get(&target_name))
-            .context("resolved target missing during MCP planning")?;
-        let mcp_path = target
-            .mcp_file
-            .as_ref()
-            .context("target missing MCP file path")?;
-
-        let raw = read_regular_or_empty(mcp_path)?;
-        let native = parse_native(&target.agent, &raw)?;
-        let digest = section_digest(&native);
-        rev_input.push_str(&format!(
-            "{}:{}:{digest}\n",
-            target.name,
-            mcp_path.display()
-        ));
-
-        let desired_map = desired_by_target.get(&target.name);
-        let owned_map = owned_by_target.get(&target.name);
-
-        let mut server_names = BTreeSet::new();
-        if let Some(d) = desired_map {
-            server_names.extend(d.keys().cloned());
-        }
-        if let Some(o) = owned_map {
-            server_names.extend(o.keys().cloned());
-        }
-
-        let mut file_plan = McpFilePlan {
-            target: target.name.clone(),
-            agent: target.agent.clone(),
-            path: mcp_path.clone(),
-            expected_section_digest: digest,
+    let mut plan_file = |target: &str,
+                         agent: &str,
+                         path: &Path,
+                         desired: &BTreeMap<String, RenderedEntry>,
+                         owned: &BTreeMap<String, McpOwnershipRecord>|
+     -> anyhow::Result<()> {
+        let native = parse_native(agent, &read_regular_or_empty(path)?)?;
+        let mut file = McpFilePlan {
+            target: target.to_string(),
+            agent: agent.to_string(),
+            path: path.to_path_buf(),
+            expected_section_digest: section_digest(&native),
             edits: NativeEdits::default(),
             before_entries: BTreeMap::new(),
             next_ownership: BTreeMap::new(),
         };
-
-        let section_vec: Vec<String> = harnesses::find(&target.agent)
-            .and_then(|s| s.mcp)
-            .map(|m| m.key_path.iter().map(|s| (*s).to_string()).collect())
-            .unwrap_or_default();
-
-        for server_name in server_names {
-            let want_rendered = desired_map.and_then(|m| m.get(&server_name));
-            let owned = owned_map.and_then(|m| m.get(&server_name));
-            let current = native.entries.get(&server_name);
-            let legacy = native.legacy_entries.get(&server_name);
-            let resolution_key = (target.name.clone(), server_name.clone());
-            let explicit_res = res_map.get(&resolution_key).copied();
-            if explicit_res.is_some() {
+        let names: BTreeSet<&String> = desired.keys().chain(owned.keys()).collect();
+        for name in names {
+            let resolution_key = (target.to_string(), name.clone());
+            let explicit = res_map.get(&resolution_key).copied();
+            if explicit.is_some() {
                 used_resolutions.insert(resolution_key);
             }
-
-            let entry_key = mcp_entry_key(mcp_path, &server_name);
-            let plan_entry = plan_single_entry(
+            let decision = decide_entry(
                 target,
-                mcp_path,
-                &server_name,
-                want_rendered,
-                owned,
-                current,
-                legacy,
-                explicit_res,
-                &section_vec,
-                &entry_key,
-                &mut file_plan,
+                agent,
+                name,
+                desired.get(name),
+                owned.get(name),
+                native.entries.get(name),
+                native.legacy_entries.get(name),
+                explicit == Some(ResolveAction::Replace),
             );
-            changes.push(plan_entry);
+            changes.push(file.record(name, desired.get(name), decision));
         }
+        files.push(file);
+        Ok(())
+    };
 
-        files.push(file_plan);
+    let nothing_desired = BTreeMap::new();
+    let nothing_owned = BTreeMap::new();
+    for target in resolution.targets.values() {
+        let desired = desired_by_target.get(&target.name);
+        let owned = owned_by_target.get(&target.name);
+        if desired.is_none() && owned.is_none() {
+            continue;
+        }
+        let path = target
+            .mcp_file
+            .as_deref()
+            .context("target missing MCP file path")?;
+        plan_file(
+            &target.name,
+            &target.agent,
+            path,
+            desired.unwrap_or(&nothing_desired),
+            owned.unwrap_or(&nothing_owned),
+        )?;
+    }
+    for ((target, path), file) in &detached {
+        plan_file(target, file.agent, path, &nothing_desired, &file.owned)?;
     }
 
     // Reject any `--resolve` that did not match a planned `(target, server)` pair.
@@ -450,354 +425,239 @@ pub fn plan_mcp_with_servers(
         }
     }
 
-    let revision = sha256_hex(rev_input.as_bytes());
     Ok(McpPlan {
         changes,
         files,
         parked,
-        revision,
     })
 }
 
+/// A native file harsync no longer syncs but still has entries in.
+struct DetachedFile {
+    agent: &'static str,
+    owned: BTreeMap<String, McpOwnershipRecord>,
+}
+
+/// What to do with one MCP entry in one native file.
+enum Decision {
+    /// Already as desired. `refresh` rewrites an out-of-date ownership record.
+    Keep { refresh: bool },
+    /// Identical but unrecorded: take ownership without touching the file.
+    Adopt,
+    /// Write the entry, over `before` if there is one.
+    Write {
+        entry: NativeEntry,
+        before: Option<NativeEntry>,
+        /// Move it out of OpenCode's v1 layout.
+        migrates_legacy: bool,
+    },
+    /// Delete the entry.
+    Remove { before: NativeEntry },
+    /// Recorded, but no longer wanted nor in the file: drop the record.
+    Forget,
+    /// Needs `--resolve`; the text says why.
+    Conflict(String),
+}
+
+/// Decides from the desired state and the native file; the ownership record only
+/// tells a hand edit from an outdated entry.
 #[allow(clippy::too_many_arguments)]
-fn plan_single_entry(
-    target: &ResolvedTarget,
-    mcp_path: &Path,
+fn decide_entry(
+    target: &str,
+    agent: &str,
     name: &str,
-    want_rendered: Option<&crate::mcp::render::RenderedEntry>,
+    want: Option<&RenderedEntry>,
     owned: Option<&McpOwnershipRecord>,
     current: Option<&NativeEntry>,
     legacy: Option<&NativeEntry>,
-    explicit_res: Option<ResolveAction>,
-    section: &[String],
-    entry_key: &str,
-    file_plan: &mut McpFilePlan,
-) -> McpEntryPlan {
-    let agent = target.agent.as_str();
-    let is_owned = owned.is_some();
+    replace: bool,
+) -> Decision {
+    let resolve = format!("--resolve {target}:{name}=replace");
+    let hand_edited =
+        |entry: &NativeEntry| owned.is_some_and(|rec| managed_entry_hash(agent, entry) != rec.hash);
 
-    // Case 1: Removal (desired is None, owned is Some).
-    let Some(want) = want_rendered else {
-        if current.is_none() {
-            // Already absent on disk: clean up ledger quietly.
-            file_plan.next_ownership.insert(entry_key.to_string(), None);
-            return McpEntryPlan {
-                target: target.name.clone(),
-                agent: target.agent.clone(),
-                path: mcp_path.to_path_buf(),
-                name: name.to_string(),
-                kind: McpChangeKind::Unchanged,
-                reason: None,
-                migrates_legacy: false,
-            };
-        }
-        let cur = current.unwrap();
-        let cur_hash = managed_entry_hash(agent, cur);
-        if let Some(rec) = owned
-            && cur_hash != rec.hash
-            && explicit_res != Some(ResolveAction::Replace)
-        {
-            return McpEntryPlan {
-                target: target.name.clone(),
-                agent: target.agent.clone(),
-                path: mcp_path.to_path_buf(),
-                name: name.to_string(),
-                kind: McpChangeKind::Conflict,
-                reason: Some(format!(
-                    "native entry was hand-edited; use --resolve {}:{name}=replace to remove it",
-                    target.name
-                )),
-                migrates_legacy: false,
-            };
-        }
-        file_plan
-            .before_entries
-            .insert(name.to_string(), Some(cur.clone()));
-        file_plan.edits.entries.insert(name.to_string(), None);
-        file_plan.next_ownership.insert(entry_key.to_string(), None);
-        return McpEntryPlan {
-            target: target.name.clone(),
-            agent: target.agent.clone(),
-            path: mcp_path.to_path_buf(),
-            name: name.to_string(),
-            kind: McpChangeKind::Remove,
-            reason: None,
-            migrates_legacy: false,
+    let Some(want) = want else {
+        return match current {
+            None => Decision::Forget,
+            Some(current) if hand_edited(current) && !replace => Decision::Conflict(format!(
+                "native entry was hand-edited; use {resolve} to remove it"
+            )),
+            Some(current) => Decision::Remove {
+                before: current.clone(),
+            },
         };
     };
-
     let want_hash = managed_entry_hash(agent, &want.entry);
 
-    // Case 2: OpenCode v2 migration when entry is absent in `mcp.servers` but
-    // exists in legacy top-level `mcp.<name>`.
-    if agent == "opencode"
-        && current.is_none()
-        && let Some(leg) = legacy
-    {
-        let leg_hash = managed_entry_hash(agent, leg);
-        let can_migrate = leg_hash == want_hash
-            || owned.is_some_and(|r| r.hash == leg_hash)
-            || explicit_res == Some(ResolveAction::Replace);
-        if can_migrate {
-            let merged =
-                merge_with_unmanaged_fields(agent, Some(leg), &want.entry, &BTreeSet::new());
-            file_plan.before_entries.insert(name.to_string(), None);
-            file_plan
-                .edits
-                .entries
-                .insert(name.to_string(), Some(merged));
-            file_plan.edits.remove_legacy.push(name.to_string());
-            file_plan.next_ownership.insert(
-                entry_key.to_string(),
-                Some(McpOwnershipRecord {
-                    target: target.name.clone(),
-                    agent: target.agent.clone(),
-                    path: mcp_path.display().to_string(),
-                    name: name.to_string(),
-                    hash: want_hash,
-                    section: section.to_vec(),
-                    option_hashes: want.option_hashes.clone(),
-                }),
-            );
-            return McpEntryPlan {
-                target: target.name.clone(),
-                agent: target.agent.clone(),
-                path: mcp_path.to_path_buf(),
-                name: name.to_string(),
-                kind: McpChangeKind::Update,
-                reason: Some("migrating legacy OpenCode v1 mcp entry into mcp.servers".into()),
-                migrates_legacy: true,
+    let Some(current) = current else {
+        // OpenCode v1 kept entries directly under `mcp`.
+        let Some(legacy) = legacy.filter(|_| agent == "opencode") else {
+            return Decision::Write {
+                entry: want.entry.clone(),
+                before: None,
+                migrates_legacy: false,
             };
-        }
-        return McpEntryPlan {
-            target: target.name.clone(),
-            agent: target.agent.clone(),
-            path: mcp_path.to_path_buf(),
-            name: name.to_string(),
-            kind: McpChangeKind::Conflict,
-            reason: Some(format!(
-                "legacy OpenCode v1 entry mcp.{name} differs from desired config; use --resolve {}:{name}=replace to migrate it",
-                target.name
-            )),
-            migrates_legacy: false,
         };
-    }
-
-    // Case 3: Absent on disk -> Add.
-    let Some(cur) = current else {
-        file_plan.before_entries.insert(name.to_string(), None);
-        file_plan
-            .edits
-            .entries
-            .insert(name.to_string(), Some(want.entry.clone()));
-        file_plan.next_ownership.insert(
-            entry_key.to_string(),
-            Some(McpOwnershipRecord {
-                target: target.name.clone(),
-                agent: target.agent.clone(),
-                path: mcp_path.display().to_string(),
-                name: name.to_string(),
-                hash: want_hash,
-                section: section.to_vec(),
-                option_hashes: want.option_hashes.clone(),
-            }),
-        );
-        return McpEntryPlan {
-            target: target.name.clone(),
-            agent: target.agent.clone(),
-            path: mcp_path.to_path_buf(),
-            name: name.to_string(),
-            kind: McpChangeKind::Add,
-            reason: None,
-            migrates_legacy: false,
+        let is_ours = managed_entry_hash(agent, legacy) == want_hash
+            || (owned.is_some() && !hand_edited(legacy));
+        if !is_ours && !replace {
+            return Decision::Conflict(format!(
+                "legacy OpenCode v1 entry mcp.{name} differs from desired config; use {resolve} to migrate it"
+            ));
+        }
+        return Decision::Write {
+            entry: merge_with_unmanaged_fields(agent, Some(legacy), &want.entry, &BTreeSet::new()),
+            before: Some(legacy.clone()),
+            migrates_legacy: true,
         };
     };
 
-    // Case 4: Present on disk. First check dropped extra options for conflicts/pruning.
-    let mut prune_options = BTreeSet::new();
-    if let Some(rec) = owned {
-        for (opt_key, prev_opt_hash) in &rec.option_hashes {
-            if !want.option_hashes.contains_key(opt_key)
-                && let Some(cur_opt_val) = cur.get(opt_key)
-            {
-                let cur_opt_hash = canonical_value_hash(cur_opt_val);
-                if &cur_opt_hash != prev_opt_hash && explicit_res != Some(ResolveAction::Replace) {
-                    return McpEntryPlan {
-                        target: target.name.clone(),
-                        agent: target.agent.clone(),
-                        path: mcp_path.to_path_buf(),
-                        name: name.to_string(),
-                        kind: McpChangeKind::Conflict,
-                        reason: Some(format!(
-                            "agent option '{opt_key}' was edited natively after being dropped from config; use --resolve {}:{name}=replace",
-                            target.name
-                        )),
-                        migrates_legacy: false,
-                    };
-                }
-                prune_options.insert(opt_key.clone());
-            }
+    // Options that config used to set and no longer does.
+    let mut dropped_options = BTreeSet::new();
+    for (key, recorded) in owned.iter().flat_map(|rec| &rec.option_hashes) {
+        if want.option_hashes.contains_key(key) {
+            continue;
+        }
+        let Some(value) = current.get(key) else {
+            continue;
+        };
+        if &canonical_value_hash(value) != recorded && !replace {
+            return Decision::Conflict(format!(
+                "agent option '{key}' was edited natively after being dropped from config; use {resolve}"
+            ));
+        }
+        dropped_options.insert(key.clone());
+    }
+    let options_differ = want
+        .option_hashes
+        .iter()
+        .any(|(key, hash)| current.get(key).map(canonical_value_hash).as_ref() != Some(hash));
+
+    let same = managed_entry_hash(agent, current) == want_hash;
+    if same && !options_differ && dropped_options.is_empty() {
+        return match owned {
+            None => Decision::Adopt,
+            Some(rec) => Decision::Keep {
+                refresh: rec.hash != want_hash
+                    || rec.option_hashes != want.option_hashes
+                    || rec.agent != agent,
+            },
+        };
+    }
+    if !same && !replace {
+        if owned.is_none() {
+            return Decision::Conflict(format!(
+                "existing unmanaged entry differs from desired config; use {resolve} to take it over"
+            ));
+        }
+        if hand_edited(current) {
+            return Decision::Conflict(format!(
+                "native entry was hand-edited; use {resolve} to overwrite it"
+            ));
         }
     }
+    Decision::Write {
+        entry: merge_with_unmanaged_fields(agent, Some(current), &want.entry, &dropped_options),
+        before: Some(current.clone()),
+        migrates_legacy: false,
+    }
+}
 
-    // Check whether desired extra options need writing on disk.
-    let options_need_write = want.option_hashes.iter().any(|(opt_key, want_opt_hash)| {
-        cur.get(opt_key).map(canonical_value_hash).as_deref() != Some(want_opt_hash.as_str())
-    });
-
-    let cur_hash = managed_entry_hash(agent, cur);
-
-    // Desired-state check FIRST: if current managed fields already equal desired!
-    if cur_hash == want_hash {
-        let needs_rewrite = options_need_write || !prune_options.is_empty();
-        if is_owned && !needs_rewrite {
-            // Refresh stored hash/agent if it differed (converged after external pull/edit).
-            if owned.is_some_and(|r| {
-                r.hash != want_hash
-                    || r.option_hashes != want.option_hashes
-                    || r.agent != target.agent
-            }) {
-                file_plan.next_ownership.insert(
-                    entry_key.to_string(),
-                    Some(McpOwnershipRecord {
-                        target: target.name.clone(),
-                        agent: target.agent.clone(),
-                        path: mcp_path.display().to_string(),
-                        name: name.to_string(),
-                        hash: want_hash,
-                        section: section.to_vec(),
-                        option_hashes: want.option_hashes.clone(),
-                    }),
-                );
+impl McpFilePlan {
+    /// Adds `decision` to this file's edits and returns its summary.
+    fn record(
+        &mut self,
+        name: &str,
+        want: Option<&RenderedEntry>,
+        decision: Decision,
+    ) -> McpEntryPlan {
+        let mut takes_ownership = false;
+        let mut drops_ownership = false;
+        let mut legacy = false;
+        let mut reason = None;
+        let kind = match decision {
+            Decision::Keep { refresh } => {
+                takes_ownership = refresh;
+                McpChangeKind::Unchanged
             }
-            return McpEntryPlan {
-                target: target.name.clone(),
-                agent: target.agent.clone(),
-                path: mcp_path.to_path_buf(),
-                name: name.to_string(),
-                kind: McpChangeKind::Unchanged,
-                reason: None,
-                migrates_legacy: false,
-            };
-        }
+            Decision::Adopt => {
+                takes_ownership = true;
+                reason = Some("identical unmanaged entry will be adopted".to_string());
+                McpChangeKind::Adopt
+            }
+            Decision::Write {
+                entry,
+                before,
+                migrates_legacy,
+            } => {
+                takes_ownership = true;
+                let kind = if before.is_some() {
+                    McpChangeKind::Update
+                } else {
+                    McpChangeKind::Add
+                };
+                if migrates_legacy {
+                    legacy = true;
+                    reason =
+                        Some("migrating legacy OpenCode v1 mcp entry into mcp.servers".to_string());
+                    self.edits.remove_legacy.push(name.to_string());
+                }
+                self.before_entries.insert(name.to_string(), before);
+                self.edits.entries.insert(name.to_string(), Some(entry));
+                kind
+            }
+            Decision::Remove { before } => {
+                drops_ownership = true;
+                self.before_entries.insert(name.to_string(), Some(before));
+                self.edits.entries.insert(name.to_string(), None);
+                McpChangeKind::Remove
+            }
+            Decision::Forget => {
+                drops_ownership = true;
+                McpChangeKind::Unchanged
+            }
+            Decision::Conflict(why) => {
+                reason = Some(why);
+                McpChangeKind::Conflict
+            }
+        };
 
-        if !is_owned && !needs_rewrite {
-            // Implicitly adopt identical unmanaged entry without rewriting native file.
-            file_plan.next_ownership.insert(
-                entry_key.to_string(),
+        let key = mcp_entry_key(&self.path, name);
+        if drops_ownership {
+            self.next_ownership.insert(key, None);
+        } else if takes_ownership && let Some(want) = want {
+            let section = harnesses::find(&self.agent)
+                .and_then(|spec| spec.mcp)
+                .map(|mcp| {
+                    mcp.key_path
+                        .iter()
+                        .map(|part| (*part).to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.next_ownership.insert(
+                key,
                 Some(McpOwnershipRecord {
-                    target: target.name.clone(),
-                    agent: target.agent.clone(),
-                    path: mcp_path.display().to_string(),
+                    target: self.target.clone(),
+                    agent: self.agent.clone(),
+                    path: self.path.display().to_string(),
                     name: name.to_string(),
-                    hash: want_hash,
-                    section: section.to_vec(),
+                    hash: managed_entry_hash(&self.agent, &want.entry),
+                    section,
                     option_hashes: want.option_hashes.clone(),
                 }),
             );
-            return McpEntryPlan {
-                target: target.name.clone(),
-                agent: target.agent.clone(),
-                path: mcp_path.to_path_buf(),
-                name: name.to_string(),
-                kind: McpChangeKind::Adopt,
-                reason: Some("identical unmanaged entry will be adopted".into()),
-                migrates_legacy: false,
-            };
         }
 
-        // Managed fields match, but extra options need writing or pruning.
-        let merged = merge_with_unmanaged_fields(agent, Some(cur), &want.entry, &prune_options);
-        file_plan
-            .before_entries
-            .insert(name.to_string(), Some(cur.clone()));
-        file_plan
-            .edits
-            .entries
-            .insert(name.to_string(), Some(merged));
-        file_plan.next_ownership.insert(
-            entry_key.to_string(),
-            Some(McpOwnershipRecord {
-                target: target.name.clone(),
-                agent: target.agent.clone(),
-                path: mcp_path.display().to_string(),
-                name: name.to_string(),
-                hash: want_hash,
-                section: section.to_vec(),
-                option_hashes: want.option_hashes.clone(),
-            }),
-        );
-        return McpEntryPlan {
-            target: target.name.clone(),
-            agent: target.agent.clone(),
-            path: mcp_path.to_path_buf(),
+        McpEntryPlan {
+            target: self.target.clone(),
+            agent: self.agent.clone(),
+            path: self.path.clone(),
             name: name.to_string(),
-            kind: McpChangeKind::Update,
-            reason: None,
-            migrates_legacy: false,
-        };
-    }
-
-    // Managed fields differ: distinguish clean update vs hand edit vs unmanaged collision.
-    if let Some(rec) = owned {
-        if cur_hash != rec.hash && explicit_res != Some(ResolveAction::Replace) {
-            return McpEntryPlan {
-                target: target.name.clone(),
-                agent: target.agent.clone(),
-                path: mcp_path.to_path_buf(),
-                name: name.to_string(),
-                kind: McpChangeKind::Conflict,
-                reason: Some(format!(
-                    "native entry was hand-edited; use --resolve {}:{name}=replace to overwrite it",
-                    target.name
-                )),
-                migrates_legacy: false,
-            };
+            kind,
+            reason,
+            migrates_legacy: legacy,
         }
-    } else if explicit_res != Some(ResolveAction::Replace) {
-        return McpEntryPlan {
-            target: target.name.clone(),
-            agent: target.agent.clone(),
-            path: mcp_path.to_path_buf(),
-            name: name.to_string(),
-            kind: McpChangeKind::Conflict,
-            reason: Some(format!(
-                "existing unmanaged entry differs from desired config; use --resolve {}:{name}=replace to take it over",
-                target.name
-            )),
-            migrates_legacy: false,
-        };
-    }
-
-    let merged = merge_with_unmanaged_fields(agent, Some(cur), &want.entry, &prune_options);
-    file_plan
-        .before_entries
-        .insert(name.to_string(), Some(cur.clone()));
-    file_plan
-        .edits
-        .entries
-        .insert(name.to_string(), Some(merged));
-    file_plan.next_ownership.insert(
-        entry_key.to_string(),
-        Some(McpOwnershipRecord {
-            target: target.name.clone(),
-            agent: target.agent.clone(),
-            path: mcp_path.display().to_string(),
-            name: name.to_string(),
-            hash: want_hash,
-            section: section.to_vec(),
-            option_hashes: want.option_hashes.clone(),
-        }),
-    );
-
-    McpEntryPlan {
-        target: target.name.clone(),
-        agent: target.agent.clone(),
-        path: mcp_path.to_path_buf(),
-        name: name.to_string(),
-        kind: McpChangeKind::Update,
-        reason: None,
-        migrates_legacy: false,
     }
 }
 
@@ -846,7 +706,7 @@ fn build_parked_reason(rec: &McpOwnershipRecord, resolution: &Resolution) -> Str
             redirected_path.display()
         );
     }
-    "parked untouched: target home or account is no longer active in this environment".to_string()
+    "parked untouched: target home or profile is no longer active in this environment".to_string()
 }
 
 /// Reads a native MCP file, refusing symlinks and directories (`lstat`), and

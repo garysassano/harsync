@@ -23,7 +23,7 @@ use crate::mcp::render::validate_server_for_client;
 use crate::paths::{Env, expand_home, fold_home};
 use crate::resolve::{EnvNotice, Resolution, resolve_targets};
 use crate::skills::{SkillEntryAction, SkillsApplyReport, SkillsPlan, apply_skills, plan_skills};
-use crate::state::{State, StateStore};
+use crate::state::{OperationLock, State, StateStore};
 use crate::{Code, Coded};
 
 /// Resource subset filter for `apply` and `diff`.
@@ -103,6 +103,13 @@ impl SyncPlan {
     /// Returns true if any MCP entry has an unresolved conflict.
     pub fn has_conflicts(&self) -> bool {
         self.mcp.as_ref().is_some_and(McpPlan::has_conflicts)
+    }
+
+    /// Fails if any MCP entry has an unresolved conflict.
+    pub fn ensure_no_conflicts(&self) -> anyhow::Result<()> {
+        self.mcp
+            .as_ref()
+            .map_or(Ok(()), McpPlan::ensure_no_conflicts)
     }
 
     /// Returns a JSON-serializable summary of this plan for `harsync diff --json`.
@@ -233,6 +240,7 @@ pub fn run_sync(
 ) -> anyhow::Result<SyncApplyReport> {
     if opts.dry_run {
         let plan = plan_sync(config, store, env, opts.only, &opts.resolutions)?;
+        plan.ensure_no_conflicts()?;
         return Ok(project_dry_run_report(&plan, opts.force));
     }
 
@@ -240,62 +248,61 @@ pub fn run_sync(
     let mut state = store.recover_and_load(&lock)?;
     let plan = plan_sync_with_state(config, store, &state, env, opts.only, &opts.resolutions)?;
 
-    // Validate before mutating anything so MCP conflicts fail cleanly without partial writes.
-    if let Some(mcp_plan) = &plan.mcp
-        && mcp_plan.has_conflicts()
-    {
-        let conflicting: Vec<String> = mcp_plan
-            .changes
-            .iter()
-            .filter(|c| c.kind == McpChangeKind::Conflict)
-            .map(|c| format!("{}:{}", c.target, c.name))
-            .collect();
-        return Err(anyhow::Error::new(
-            Coded::new(
-                Code::Conflict,
-                format!(
-                    "MCP sync blocked by conflict(s): {}; inspect `harsync diff` and pass --resolve <target>:<name>=replace",
-                    conflicting.join(", ")
-                ),
-            )
-            .with("conflicts", conflicting),
-        ));
-    }
+    // Before the first write, so a conflict leaves everything as it was.
+    plan.ensure_no_conflicts()?;
 
-    let backups_root = store.root().join("backups");
+    let applied = apply_plan(&plan, config, store, &lock, &mut state, opts.force);
+    // Also after a failure, so links and entries already written stay owned.
+    let saved = store.save_state(&lock, &state);
+    let (skills, instructions, mcp) = applied?;
+    saved?;
 
-    let skills_report = match &plan.skills {
-        Some(skills_plan) => Some(apply_skills(skills_plan, &mut state, opts.force)?),
+    Ok(SyncApplyReport {
+        dry_run: false,
+        skills,
+        instructions,
+        mcp,
+        notices: plan.resolution.notices,
+        parked: plan.mcp.map(|p| p.parked).unwrap_or_default(),
+    })
+}
+
+type AppliedReports = (
+    Option<SkillsApplyReport>,
+    Option<InstructionsApplyReport>,
+    Option<McpApplyReport>,
+);
+
+fn apply_plan(
+    plan: &SyncPlan,
+    config: &Config,
+    store: &StateStore,
+    lock: &OperationLock,
+    state: &mut State,
+    force: bool,
+) -> anyhow::Result<AppliedReports> {
+    let skills = match &plan.skills {
+        Some(skills_plan) => Some(apply_skills(skills_plan, state, force)?),
         None => None,
     };
-
-    let instructions_report = match &plan.instructions {
-        Some(instr_plan) => Some(apply_instructions(instr_plan, &mut state, &backups_root)?),
+    let instructions = match &plan.instructions {
+        Some(instr_plan) => Some(apply_instructions(
+            instr_plan,
+            state,
+            &store.root().join("backups"),
+        )?),
         None => None,
     };
-
-    let mcp_report = match &plan.mcp {
+    let mcp = match &plan.mcp {
         Some(mcp_plan) => {
             let locks = LockfileSet::load_for_config(config)?;
             let effective = resolve_effective_mcp_servers(config, &locks)?;
             state.reconcile_mcp_provenance(&effective);
-            Some(apply_mcp(mcp_plan, store, &lock, &mut state)?)
+            Some(apply_mcp(mcp_plan, store, lock, state)?)
         }
         None => None,
     };
-
-    store.save_state(&lock, &state)?;
-
-    let parked = plan.mcp.map(|p| p.parked).unwrap_or_default();
-
-    Ok(SyncApplyReport {
-        dry_run: false,
-        skills: skills_report,
-        instructions: instructions_report,
-        mcp: mcp_report,
-        notices: plan.resolution.notices,
-        parked,
-    })
+    Ok((skills, instructions, mcp))
 }
 
 fn project_dry_run_report(plan: &SyncPlan, force: bool) -> SyncApplyReport {

@@ -32,6 +32,17 @@ pub struct McpApplyReport {
     pub backup_ids: Vec<String>,
 }
 
+/// Outcome of [`restore_mcp_backup`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RestoredBackup {
+    /// Backup that was restored.
+    pub id: String,
+    /// Native file it was restored to.
+    pub path: String,
+    /// New backup of the entries as they were just before; restoring it undoes this.
+    pub undo_id: String,
+}
+
 /// Applies a validated [`McpPlan`] under an active [`OperationLock`].
 ///
 /// Refuses to write if `plan` contains unresolved conflicts. For every file
@@ -45,24 +56,7 @@ pub fn apply_mcp(
     lock: &OperationLock,
     state: &mut State,
 ) -> anyhow::Result<McpApplyReport> {
-    if plan.has_conflicts() {
-        let conflicting: Vec<String> = plan
-            .changes
-            .iter()
-            .filter(|c| c.kind == McpChangeKind::Conflict)
-            .map(|c| format!("{}:{}", c.target, c.name))
-            .collect();
-        return Err(anyhow::Error::new(
-            Coded::new(
-                Code::Conflict,
-                format!(
-                    "MCP sync blocked by conflict(s): {}; inspect `harsync diff` and pass --resolve <target>:<name>=replace",
-                    conflicting.join(", ")
-                ),
-            )
-            .with("conflicts", conflicting),
-        ));
-    }
+    plan.ensure_no_conflicts()?;
 
     let mut report = McpApplyReport::default();
     for change in &plan.changes {
@@ -181,13 +175,13 @@ pub fn apply_mcp(
 ///
 /// Refuses with [`Code::Conflict`] if any backed-up entry on disk has been
 /// modified since the backup was created, so newer edits are never overwritten.
-/// Creates a new backup before reverting.
+/// Creates a new backup before reverting, so a restore can be undone.
 pub fn restore_mcp_backup(
     id: &str,
     store: &StateStore,
     lock: &OperationLock,
     state: &mut State,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<RestoredBackup> {
     let backups_root = store.root().join("backups");
     let backup = read_backup(&backups_root, id)?;
     let path = Path::new(&backup.path);
@@ -220,7 +214,7 @@ pub fn restore_mcp_backup(
     let reverted_raw = edit_native(&backup.agent, &current_raw, &edits)?;
 
     // Record a new backup of the pre-restore state.
-    let new_backup_id = write_backup(
+    let undo_id = write_backup(
         &backups_root,
         &backup.target,
         &backup.agent,
@@ -266,7 +260,11 @@ pub fn restore_mcp_backup(
     store.save_state(lock, state)?;
     store.clear_pending(lock)?;
 
-    Ok(new_backup_id)
+    Ok(RestoredBackup {
+        id: id.to_string(),
+        path: backup.path,
+        undo_id,
+    })
 }
 
 #[cfg(test)]
@@ -382,10 +380,24 @@ args = ["-y", "@example/docs-mcp@1.0.0"]
 
         // Restore that last backup -> reverts claude to custom@9.9.9 while keeping lastSession!
         let backup_id = &rep2.backup_ids[0];
-        restore_mcp_backup(backup_id, &store, &lock, &mut state).unwrap();
+        let restored = restore_mcp_backup(backup_id, &store, &lock, &mut state).unwrap();
+        assert_eq!(restored.path, claude_path.display().to_string());
         let reverted = fs::read_to_string(&claude_path).unwrap();
         assert!(reverted.contains("custom@9.9.9"));
         assert!(reverted.contains("\"lastSession\": 42"));
+
+        // Restoring the migration brings the user's own OpenCode entry back.
+        let oc_backup = crate::mcp::backups::list_backups(&store.root().join("backups"))
+            .unwrap()
+            .into_iter()
+            .find(|b| b.target == "opencode")
+            .unwrap();
+        restore_mcp_backup(&oc_backup.id, &store, &lock, &mut state).unwrap();
+        let oc_restored = parse_native("opencode", &fs::read_to_string(&oc_path).unwrap()).unwrap();
+        assert_eq!(
+            oc_restored.entries["docs"]["protocol"],
+            serde_json::json!("legacy")
+        );
 
         // Undeclared CLAUDE_CONFIG_DIR parks default ~/.claude.json entry instead of pruning it!
         let stray = home.join(".claude-stray");
@@ -395,5 +407,30 @@ args = ["-y", "@example/docs-mcp@1.0.0"]
         let parked_plan = plan_mcp(&cfg, &stray_res, &state, &[]).unwrap();
         assert_eq!(parked_plan.parked.len(), 1);
         assert!(parked_plan.parked[0].reason.contains("CLAUDE_CONFIG_DIR"));
+    }
+
+    #[test]
+    fn moving_a_profile_removes_its_entries_from_the_old_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let store = StateStore::new(tmp.path().join("state"));
+        let lock = store.try_lock().unwrap();
+        let env = Env::isolated(&home);
+        let mut state = State::default();
+        for dir in [".one", ".two"] {
+            fs::create_dir_all(home.join(dir)).unwrap();
+            let cfg = Config::parse(&format!(
+                "[harnesses]\nwork = {{ agent = \"claude\", config_dir = \"~/{dir}\" }}\n[mcp.docs]\ncommand = \"docs\"\n"
+            ))
+            .unwrap();
+            let res = resolve_targets(&cfg, &env).unwrap();
+            let plan = plan_mcp(&cfg, &res, &state, &[]).unwrap();
+            assert!(plan.parked.is_empty());
+            apply_mcp(&plan, &store, &lock, &mut state).unwrap();
+        }
+        let read = |dir: &str| fs::read_to_string(home.join(dir).join(".claude.json")).unwrap();
+        assert!(!read(".one").contains("docs"));
+        assert!(read(".two").contains("docs"));
+        assert_eq!(state.mcp.len(), 1);
     }
 }
