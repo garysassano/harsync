@@ -38,12 +38,10 @@ pub enum Code {
     Locked,
     /// The underlying state or native file changed since preview.
     RevisionMismatch,
-    /// A referenced harness or account target is unknown.
+    /// A referenced harness or profile is unknown.
     HarnessNotFound,
     /// Two targets resolve to the same destination path through environment overrides.
     EnvOverlap,
-    /// A command is scaffolded but not implemented yet.
-    Unimplemented,
     /// Any other error; the message describes the failure.
     Other,
 }
@@ -58,7 +56,6 @@ impl Code {
             Self::RevisionMismatch => "revision_mismatch",
             Self::HarnessNotFound => "harness_not_found",
             Self::EnvOverlap => "env_overlap",
-            Self::Unimplemented => "unimplemented",
             Self::Other => "other",
         }
     }

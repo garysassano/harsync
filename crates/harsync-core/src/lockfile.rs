@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{BundleConfig, BundleMcpOverride, Config, McpServerConfig, ROOT_SCOPE};
+use crate::config::{BundleConfig, BundleMcpOverride, Config, McpServerConfig};
 use crate::files::{Access, atomic_write};
 use crate::paths::lexical_clean;
 use crate::{Code, Coded};
@@ -433,31 +433,6 @@ pub fn apply_bundle_routing_and_override(
     }
 
     srv
-}
-
-/// Helper returning effective MCP servers using an empty lockfile set when only
-/// user-declared `[mcp.*]` entries are needed (e.g. unit tests without bundles).
-pub fn user_only_mcp_servers(config: &Config) -> BTreeMap<String, EffectiveMcpServer> {
-    config
-        .mcp
-        .iter()
-        .map(|(name, server)| {
-            (
-                name.clone(),
-                EffectiveMcpServer {
-                    name: name.clone(),
-                    scope_id: config
-                        .provenance
-                        .mcp_scope
-                        .get(name)
-                        .cloned()
-                        .unwrap_or_else(|| ROOT_SCOPE.to_string()),
-                    provenance: "user".to_string(),
-                    server: server.clone(),
-                },
-            )
-        })
-        .collect()
 }
 
 #[cfg(test)]

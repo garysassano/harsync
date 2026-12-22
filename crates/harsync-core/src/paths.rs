@@ -185,14 +185,6 @@ pub fn fold_home(path: &Path, home: &Path) -> String {
     raw.into_owned()
 }
 
-/// Folds a string path under `home` back to `~/` when applicable.
-pub fn fold_home_str(raw: &str, home: &Path) -> String {
-    if raw.is_empty() || raw.starts_with('~') {
-        return raw.to_string();
-    }
-    fold_home(Path::new(raw), home)
-}
-
 /// Lexically normalizes `.` and redundant separators without touching the filesystem.
 pub fn lexical_clean(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -335,8 +327,11 @@ mod tests {
             fold_home(Path::new("/home/alice2/.agents/skills"), home),
             "/home/alice2/.agents/skills"
         );
-        assert_eq!(fold_home_str("~/.claude/skills", home), "~/.claude/skills");
-        assert_eq!(fold_home_str("", home), "");
+        assert_eq!(
+            fold_home(Path::new("~/.claude/skills"), home),
+            "~/.claude/skills"
+        );
+        assert_eq!(fold_home(Path::new(""), home), "");
     }
 
     #[test]

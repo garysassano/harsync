@@ -26,7 +26,7 @@ pub const MAX_BACKUPS_PER_FILE: usize = 20;
 pub struct McpBackupRecord {
     /// Backup identifier (`<unix_nanos>-<path_hash_8>`).
     pub id: String,
-    /// Target name (harness or account).
+    /// Target name (harness or profile).
     pub target: String,
     /// Canonical harness name.
     pub agent: String,

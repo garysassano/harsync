@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::Context;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -264,8 +263,7 @@ pub enum McpTransport {
 }
 
 /// Either a non-secret literal string or an environment variable reference.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum EnvValue {
     /// Reference to an environment variable (`{ from_env = "VAR_NAME" }`).
@@ -275,6 +273,60 @@ pub enum EnvValue {
     },
     /// Non-secret literal string value.
     Literal(String),
+}
+
+/// Reference to an environment variable (`{ from_env = "VAR_NAME" }`).
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+struct FromEnvTable {
+    /// Environment variable name whose value is supplied at runtime.
+    from_env: String,
+}
+
+impl<'de> Deserialize<'de> for EnvValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EnvValueVisitor;
+
+        impl<'de> Visitor<'de> for EnvValueVisitor {
+            type Value = EnvValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string or { from_env = \"VAR\" }")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(EnvValue::Literal(value.to_string()))
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                let table = FromEnvTable::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Ok(EnvValue::FromEnv {
+                    from_env: table.from_env,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(EnvValueVisitor)
+    }
+}
+
+#[cfg(test)]
+impl schemars::JsonSchema for EnvValue {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("EnvValue")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let reference = FromEnvTable::json_schema(generator);
+        schemars::json_schema!({
+            "description": "Either a non-secret literal string or an environment variable reference.",
+            "anyOf": [
+                reference,
+                { "description": "Non-secret literal string value.", "type": "string" }
+            ]
+        })
+    }
 }
 
 /// Portable MCP server declaration rendered into each target harness's native format.
@@ -486,105 +538,6 @@ pub fn check_schema_header(raw: &str, version: &str) -> SchemaHeaderStatus {
     SchemaHeaderStatus::Missing { suggested }
 }
 
-/// Folds absolute home directory prefixes back to `~/` in a TOML document's
-/// path fields while preserving comments and formatting.
-pub fn fold_document_home_paths(raw: &str, home: &Path) -> anyhow::Result<String> {
-    let mut doc: toml_edit::DocumentMut = raw.parse().context("parsing TOML for home folding")?;
-
-    fold_table_string(&mut doc, &["skills", "source"], home);
-    fold_table_string(&mut doc, &["instructions", "source"], home);
-
-    if let Some(harnesses_tbl) = doc.get_mut("harnesses").and_then(|i| i.as_table_like_mut()) {
-        for (_, item) in harnesses_tbl.iter_mut() {
-            if let Some(table) = item.as_table_like_mut() {
-                fold_key_in_table(table, "config_dir", home);
-            }
-        }
-    }
-
-    if let Some(bundles) = doc.get_mut("bundles").and_then(|i| i.as_table_like_mut()) {
-        for (_, item) in bundles.iter_mut() {
-            if let Some(table) = item.as_table_like_mut() {
-                fold_key_in_table(table, "source", home);
-            }
-        }
-    }
-
-    Ok(doc.to_string())
-}
-
-fn fold_table_string(doc: &mut toml_edit::DocumentMut, path: &[&str], home: &Path) {
-    let Some((&leaf, parents)) = path.split_last() else {
-        return;
-    };
-    let mut current: &mut dyn toml_edit::TableLike = doc.as_table_mut();
-    for &key in parents {
-        let Some(next) = current.get_mut(key).and_then(|i| i.as_table_like_mut()) else {
-            return;
-        };
-        current = next;
-    }
-    fold_key_in_table(current, leaf, home);
-}
-
-fn fold_key_in_table(table: &mut dyn toml_edit::TableLike, key: &str, home: &Path) {
-    let Some(item) = table.get_mut(key) else {
-        return;
-    };
-    let Some(value) = item.as_value_mut() else {
-        return;
-    };
-    let Some(current) = value.as_str() else {
-        return;
-    };
-    let folded = crate::paths::fold_home_str(current, home);
-    if folded != current {
-        let decor = value.decor().clone();
-        let mut replacement = toml_edit::Value::from(folded);
-        *replacement.decor_mut() = decor;
-        *value = replacement;
-    }
-}
-
-/// Returns the default configuration file path (`~/.config/harsync/config.toml`
-/// or `$XDG_CONFIG_HOME/harsync/config.toml` when `$XDG_CONFIG_HOME` is absolute).
-pub fn default_config_path() -> anyhow::Result<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-        let path = PathBuf::from(xdg);
-        if path.is_absolute() {
-            return Ok(path.join("harsync").join("config.toml"));
-        }
-    }
-    let home = home_dir().context("could not determine home directory")?;
-    Ok(home.join(".config").join("harsync").join("config.toml"))
-}
-
-/// Resolves the configuration file path from CLI flag, `$HARSYNC_CONFIG`, or default.
-pub fn resolve_config_path(explicit: Option<&Path>) -> anyhow::Result<PathBuf> {
-    if let Some(path) = explicit {
-        return Ok(path.to_path_buf());
-    }
-    if let Some(env_path) = std::env::var_os("HARSYNC_CONFIG")
-        && !env_path.is_empty()
-    {
-        return Ok(PathBuf::from(env_path));
-    }
-    default_config_path()
-}
-
-fn home_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .map(PathBuf::from)
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var_os("HOME").map(PathBuf::from)
-    }
-}
-
 impl Config {
     /// Parses and validates a single TOML configuration string.
     pub fn parse(raw: &str) -> anyhow::Result<Self> {
@@ -596,14 +549,7 @@ impl Config {
 
     /// Loads a single configuration file (without resolving `[include]`).
     pub fn load(path: &Path) -> anyhow::Result<(Self, String)> {
-        let raw = fs::read_to_string(path).map_err(|err| {
-            Coded::wrap(
-                Code::ConfigInvalid,
-                format!("failed to read config file {}", path.display()),
-                err.into(),
-            )
-            .with("path", path.display().to_string())
-        })?;
+        let raw = read_config_file(path, "config")?;
         let mut cfg = Self::parse_raw(&raw, Some(path))?;
         cfg.record_single_file_provenance(path);
         cfg.validate()?;
@@ -613,273 +559,157 @@ impl Config {
     /// Loads the root configuration file together with any `[include].layers`
     /// (per-machine overrides) and `[include].scopes` (additive per-tree scopes).
     pub fn load_with_includes(path: &Path, env: &Env) -> anyhow::Result<(Self, String)> {
-        let raw = fs::read_to_string(path).map_err(|err| {
-            Coded::wrap(
-                Code::ConfigInvalid,
-                format!("failed to read config file {}", path.display()),
-                err.into(),
-            )
-            .with("path", path.display().to_string())
-        })?;
+        let raw = read_config_file(path, "config")?;
         let root_path = lexical_clean(path);
         let root_dir = root_path
             .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
 
         let mut merged = Self::parse_raw(&raw, Some(&root_path))?;
         merged.record_single_file_provenance(&root_path);
+        let include = merged.include.clone().unwrap_or_default();
 
-        let include_cfg = merged.include.clone();
-        if let Some(inc) = include_cfg {
-            // 1. Layers: optional per-machine files; entry-level replacement.
-            for raw_layer in &inc.layers {
-                let layer_path = resolve_include_path(raw_layer, &root_dir, &env.home);
-                if !layer_path.exists() {
-                    continue;
-                }
-                let layer_raw = fs::read_to_string(&layer_path).map_err(|err| {
-                    Coded::wrap(
-                        Code::ConfigInvalid,
-                        format!("failed to read layer file {}", layer_path.display()),
-                        err.into(),
-                    )
-                    .with("path", layer_path.display().to_string())
-                })?;
-                let layer = Self::parse_raw(&layer_raw, Some(&layer_path))?;
-                if layer.include.is_some() {
-                    return Err(anyhow::Error::new(
-                        Coded::new(
-                            Code::ConfigInvalid,
-                            format!(
-                                "{}: [include] is allowed in the root config only",
-                                layer_path.display()
-                            ),
-                        )
-                        .with("path", layer_path.display().to_string()),
-                    ));
-                }
-                if layer.settings.is_some() {
-                    return Err(anyhow::Error::new(
-                        Coded::new(
-                            Code::ConfigInvalid,
-                            format!(
-                                "{}: [settings] is allowed in the root config only",
-                                layer_path.display()
-                            ),
-                        )
-                        .with("path", layer_path.display().to_string()),
-                    ));
-                }
-                if let Some(s) = layer.skills {
-                    merged.skills = Some(s);
-                }
-                if let Some(i) = layer.instructions {
-                    merged.instructions = Some(i);
-                }
-                for (name, entry) in layer.harnesses {
-                    if entry.is_disabled() {
-                        merged.harnesses.remove(&name);
-                        merged.provenance.harness_scope.remove(&name);
-                        merged.provenance.harness_file.remove(&name);
-                    } else {
-                        merged.harnesses.insert(name.clone(), entry);
-                        merged
-                            .provenance
-                            .harness_scope
-                            .insert(name.clone(), ROOT_SCOPE.to_string());
-                        merged
-                            .provenance
-                            .harness_file
-                            .insert(name, layer_path.clone());
-                    }
-                }
-                for (name, srv) in layer.mcp {
-                    merged.mcp.insert(name.clone(), srv);
-                    merged
-                        .provenance
-                        .mcp_scope
-                        .insert(name.clone(), ROOT_SCOPE.to_string());
-                    merged.provenance.mcp_file.insert(name, layer_path.clone());
-                }
-                for (name, bundle) in layer.bundles {
-                    merged.bundles.insert(name.clone(), bundle);
-                    merged
-                        .provenance
-                        .bundle_scope
-                        .insert(name.clone(), ROOT_SCOPE.to_string());
-                    merged
-                        .provenance
-                        .bundle_file
-                        .insert(name, layer_path.clone());
-                }
-                merged.provenance.loaded_layers.push(layer_path);
-            }
-
-            // 2. Scopes: additive per-tree files or `*` globs; collisions are errors.
-            let mut scope_paths = Vec::new();
-            let mut seen_scopes = BTreeSet::new();
-            for pattern in &inc.scopes {
-                for matched in expand_scope_glob(pattern, &root_dir, &env.home) {
-                    let clean = lexical_clean(&matched);
-                    if clean != root_path && seen_scopes.insert(clean.clone()) {
-                        scope_paths.push(clean);
-                    }
-                }
-            }
-            scope_paths.sort();
-
-            for scope_path in scope_paths {
-                let scope_raw = fs::read_to_string(&scope_path).map_err(|err| {
-                    Coded::wrap(
-                        Code::ConfigInvalid,
-                        format!("failed to read scope file {}", scope_path.display()),
-                        err.into(),
-                    )
-                    .with("path", scope_path.display().to_string())
-                })?;
-                let scope_cfg = Self::parse_raw(&scope_raw, Some(&scope_path))?;
-                if scope_cfg.include.is_some() {
-                    return Err(anyhow::Error::new(
-                        Coded::new(
-                            Code::ConfigInvalid,
-                            format!(
-                                "{}: [include] is allowed in the root config only",
-                                scope_path.display()
-                            ),
-                        )
-                        .with("path", scope_path.display().to_string()),
-                    ));
-                }
-                if scope_cfg.settings.is_some() {
-                    return Err(anyhow::Error::new(
-                        Coded::new(
-                            Code::ConfigInvalid,
-                            format!(
-                                "{}: [settings] is allowed in the root config only",
-                                scope_path.display()
-                            ),
-                        )
-                        .with("path", scope_path.display().to_string()),
-                    ));
-                }
-
-                let scope_id = scope_path.display().to_string();
-
-                if let Some(s) = scope_cfg.skills {
-                    merged.provenance.scope_skills.insert(scope_id.clone(), s);
-                }
-                if let Some(i) = scope_cfg.instructions {
-                    merged
-                        .provenance
-                        .scope_instructions
-                        .insert(scope_id.clone(), i);
-                }
-
-                for (name, entry) in scope_cfg.harnesses {
-                    if entry.is_disabled() {
-                        return Err(anyhow::Error::new(
-                            Coded::new(
-                                Code::ConfigInvalid,
-                                format!(
-                                    "{}: scope files are additive only and cannot set harnesses.{name} = false",
-                                    scope_path.display()
-                                ),
-                            )
-                            .with("path", scope_path.display().to_string())
-                            .with("harness", name),
-                        ));
-                    }
-                    if let Some(prev_file) = merged.provenance.harness_file.get(&name) {
-                        return Err(anyhow::Error::new(
-                            Coded::new(
-                                Code::ConfigInvalid,
-                                format!(
-                                    "harnesses.{name} declared in both {} and {}",
-                                    prev_file.display(),
-                                    scope_path.display()
-                                ),
-                            )
-                            .with("harness", name),
-                        ));
-                    }
-                    merged.harnesses.insert(name.clone(), entry);
-                    merged
-                        .provenance
-                        .harness_scope
-                        .insert(name.clone(), scope_id.clone());
-                    merged
-                        .provenance
-                        .harness_file
-                        .insert(name, scope_path.clone());
-                }
-
-                for (name, srv) in scope_cfg.mcp {
-                    if let Some(prev_file) = merged.provenance.mcp_file.get(&name) {
-                        return Err(anyhow::Error::new(
-                            Coded::new(
-                                Code::ConfigInvalid,
-                                format!(
-                                    "mcp.{name} declared in both {} and {}",
-                                    prev_file.display(),
-                                    scope_path.display()
-                                ),
-                            )
-                            .with("server", name),
-                        ));
-                    }
-                    merged.mcp.insert(name.clone(), srv);
-                    merged
-                        .provenance
-                        .mcp_scope
-                        .insert(name.clone(), scope_id.clone());
-                    merged.provenance.mcp_file.insert(name, scope_path.clone());
-                }
-
-                for (name, bundle) in scope_cfg.bundles {
-                    if let Some(prev_file) = merged.provenance.bundle_file.get(&name) {
-                        return Err(anyhow::Error::new(
-                            Coded::new(
-                                Code::ConfigInvalid,
-                                format!(
-                                    "bundles.{name} declared in both {} and {}",
-                                    prev_file.display(),
-                                    scope_path.display()
-                                ),
-                            )
-                            .with("bundle", name),
-                        ));
-                    }
-                    merged.bundles.insert(name.clone(), bundle);
-                    merged
-                        .provenance
-                        .bundle_scope
-                        .insert(name.clone(), scope_id.clone());
-                    merged
-                        .provenance
-                        .bundle_file
-                        .insert(name, scope_path.clone());
-                }
-
-                merged.provenance.loaded_scopes.push(scope_path);
+        for layer in &include.layers {
+            let path = resolve_include_path(layer, &root_dir, &env.home);
+            if path.exists() {
+                merged.apply_layer(Self::load_included(&path, "layer")?, path);
             }
         }
+        merged.drop_disabled_harnesses();
 
-        // Remove any root entries explicitly set to `false` so `false` == absent.
-        let disabled: Vec<String> = merged
-            .harnesses
-            .iter()
-            .filter(|(_, e)| e.is_disabled())
-            .map(|(k, _)| k.clone())
-            .collect();
-        for name in disabled {
-            merged.harnesses.remove(&name);
-            merged.provenance.harness_scope.remove(&name);
-            merged.provenance.harness_file.remove(&name);
+        let mut scopes = BTreeSet::new();
+        for pattern in &include.scopes {
+            scopes.extend(
+                expand_scope_glob(pattern, &root_dir, &env.home)
+                    .iter()
+                    .map(|path| lexical_clean(path)),
+            );
+        }
+        scopes.remove(&root_path);
+        for path in scopes {
+            merged.add_scope(Self::load_included(&path, "scope")?, path)?;
         }
 
         merged.validate()?;
         Ok((merged, raw))
+    }
+
+    /// Reads a layer or scope file, which may not have root-only sections.
+    fn load_included(path: &Path, kind: &str) -> anyhow::Result<Self> {
+        let cfg = Self::parse_raw(&read_config_file(path, kind)?, Some(path))?;
+        for (section, present) in [
+            ("include", cfg.include.is_some()),
+            ("settings", cfg.settings.is_some()),
+        ] {
+            if present {
+                return Err(anyhow::Error::new(
+                    Coded::new(
+                        Code::ConfigInvalid,
+                        format!(
+                            "{}: [{section}] is allowed in the root config only",
+                            path.display()
+                        ),
+                    )
+                    .with("path", path.display().to_string()),
+                ));
+            }
+        }
+        Ok(cfg)
+    }
+
+    /// Merges a per-machine layer, whose entries replace existing ones.
+    fn apply_layer(&mut self, layer: Self, path: PathBuf) {
+        if let Some(skills) = layer.skills {
+            self.skills = Some(skills);
+        }
+        if let Some(instructions) = layer.instructions {
+            self.instructions = Some(instructions);
+        }
+        for (name, entry) in layer.harnesses {
+            self.insert_harness(name, entry, ROOT_SCOPE, &path);
+        }
+        for (name, server) in layer.mcp {
+            self.insert_mcp(name, server, ROOT_SCOPE, &path);
+        }
+        for (name, bundle) in layer.bundles {
+            self.insert_bundle(name, bundle, ROOT_SCOPE, &path);
+        }
+        self.provenance.loaded_layers.push(path);
+    }
+
+    /// Adds a per-tree scope, which may not touch entries of other files.
+    fn add_scope(&mut self, scope: Self, path: PathBuf) -> anyhow::Result<()> {
+        let id = path.display().to_string();
+        if let Some(skills) = scope.skills {
+            self.provenance.scope_skills.insert(id.clone(), skills);
+        }
+        if let Some(instructions) = scope.instructions {
+            self.provenance
+                .scope_instructions
+                .insert(id.clone(), instructions);
+        }
+        for (name, entry) in scope.harnesses {
+            if entry.is_disabled() {
+                return Err(anyhow::Error::new(
+                    Coded::new(
+                        Code::ConfigInvalid,
+                        format!(
+                            "{id}: scope files are additive only and cannot set harnesses.{name} = false"
+                        ),
+                    )
+                    .with("path", id)
+                    .with("harness", name),
+                ));
+            }
+            let previous = self.provenance.harness_file.get(&name);
+            ensure_declared_once("harnesses", "harness", &name, previous, &path)?;
+            self.insert_harness(name, entry, &id, &path);
+        }
+        for (name, server) in scope.mcp {
+            let previous = self.provenance.mcp_file.get(&name);
+            ensure_declared_once("mcp", "server", &name, previous, &path)?;
+            self.insert_mcp(name, server, &id, &path);
+        }
+        for (name, bundle) in scope.bundles {
+            let previous = self.provenance.bundle_file.get(&name);
+            ensure_declared_once("bundles", "bundle", &name, previous, &path)?;
+            self.insert_bundle(name, bundle, &id, &path);
+        }
+        self.provenance.loaded_scopes.push(path);
+        Ok(())
+    }
+
+    fn insert_harness(&mut self, name: String, entry: HarnessEntry, scope: &str, file: &Path) {
+        let from = &mut self.provenance;
+        from.harness_scope.insert(name.clone(), scope.to_string());
+        from.harness_file.insert(name.clone(), file.to_path_buf());
+        self.harnesses.insert(name, entry);
+    }
+
+    fn insert_mcp(&mut self, name: String, server: McpServerConfig, scope: &str, file: &Path) {
+        let from = &mut self.provenance;
+        from.mcp_scope.insert(name.clone(), scope.to_string());
+        from.mcp_file.insert(name.clone(), file.to_path_buf());
+        self.mcp.insert(name, server);
+    }
+
+    fn insert_bundle(&mut self, name: String, bundle: BundleConfig, scope: &str, file: &Path) {
+        let from = &mut self.provenance;
+        from.bundle_scope.insert(name.clone(), scope.to_string());
+        from.bundle_file.insert(name.clone(), file.to_path_buf());
+        self.bundles.insert(name, bundle);
+    }
+
+    /// Forgets harnesses set to `false`, which means the same as leaving them out.
+    fn drop_disabled_harnesses(&mut self) {
+        let from = &mut self.provenance;
+        self.harnesses.retain(|name, entry| {
+            if entry.is_disabled() {
+                from.harness_scope.remove(name);
+                from.harness_file.remove(name);
+            }
+            !entry.is_disabled()
+        });
     }
 
     fn parse_raw(raw: &str, path: Option<&Path>) -> anyhow::Result<Self> {
@@ -1029,22 +859,46 @@ impl Config {
 
     /// Validates semantic constraints across harnesses, profiles, MCP servers, and bundles.
     pub fn validate(&self) -> anyhow::Result<()> {
-        if let Some(skills) = &self.skills
-            && skills.source.trim().is_empty()
-        {
-            return Err(anyhow::Error::new(Coded::new(
-                Code::ConfigInvalid,
-                "skills.source must not be empty",
-            )));
-        }
-
-        if let Some(instructions) = &self.instructions
-            && instructions.source.trim().is_empty()
-        {
-            return Err(anyhow::Error::new(Coded::new(
-                Code::ConfigInvalid,
-                "instructions.source must not be empty",
-            )));
+        let from = &self.provenance;
+        let sources = [
+            (
+                "skills",
+                self.skills
+                    .iter()
+                    .map(|s| (ROOT_SCOPE, &s.source))
+                    .chain(
+                        from.scope_skills
+                            .iter()
+                            .map(|(id, s)| (id.as_str(), &s.source)),
+                    )
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "instructions",
+                self.instructions
+                    .iter()
+                    .map(|i| (ROOT_SCOPE, &i.source))
+                    .chain(
+                        from.scope_instructions
+                            .iter()
+                            .map(|(id, i)| (id.as_str(), &i.source)),
+                    )
+                    .collect(),
+            ),
+        ];
+        for (section, declared) in sources {
+            for (scope, source) in declared {
+                if source.trim().is_empty() {
+                    let file = match scope {
+                        ROOT_SCOPE => String::new(),
+                        path => format!("{path}: "),
+                    };
+                    return Err(anyhow::Error::new(Coded::new(
+                        Code::ConfigInvalid,
+                        format!("{file}{section}.source must not be empty"),
+                    )));
+                }
+            }
         }
 
         let mut seen_canonical_builtins: BTreeMap<&'static str, String> = BTreeMap::new();
@@ -1105,7 +959,7 @@ impl Config {
                         .with("agent", agent_raw),
                     ));
                 };
-                if !harnesses::supports_accounts(canonical) {
+                if !harnesses::supports_profiles(canonical) {
                     return Err(anyhow::Error::new(
                         Coded::new(
                             Code::ConfigInvalid,
@@ -1241,6 +1095,42 @@ impl Config {
 
         Ok(())
     }
+}
+
+fn read_config_file(path: &Path, kind: &str) -> anyhow::Result<String> {
+    fs::read_to_string(path).map_err(|err| {
+        anyhow::Error::new(
+            Coded::wrap(
+                Code::ConfigInvalid,
+                format!("failed to read {kind} file {}", path.display()),
+                err.into(),
+            )
+            .with("path", path.display().to_string()),
+        )
+    })
+}
+
+fn ensure_declared_once(
+    section: &str,
+    kind: &str,
+    name: &str,
+    previous: Option<&PathBuf>,
+    path: &Path,
+) -> anyhow::Result<()> {
+    let Some(previous) = previous else {
+        return Ok(());
+    };
+    Err(anyhow::Error::new(
+        Coded::new(
+            Code::ConfigInvalid,
+            format!(
+                "{section}.{name} declared in both {} and {}",
+                previous.display(),
+                path.display()
+            ),
+        )
+        .with(kind, name),
+    ))
 }
 
 /// Checks that a bundle's `path` or `into` stays below the directory it is joined to.
@@ -1397,6 +1287,34 @@ fn validate_mcp_server(
                 ));
             }
         }
+    }
+
+    // Fields of the other transport would never reach a harness.
+    let (transport_name, misplaced) = match transport {
+        McpTransport::Stdio => (
+            "stdio",
+            vec![
+                ("headers", !server.headers.is_empty()),
+                ("bearer_token_env", server.bearer_token_env.is_some()),
+            ],
+        ),
+        McpTransport::StreamableHttp => (
+            "streamable-http",
+            vec![
+                ("args", !server.args.is_empty()),
+                ("env", !server.env.is_empty()),
+                ("pass_env", !server.pass_env.is_empty()),
+            ],
+        ),
+    };
+    if let Some((field, _)) = misplaced.into_iter().find(|(_, set)| *set) {
+        return Err(anyhow::Error::new(
+            Coded::new(
+                Code::ConfigInvalid,
+                format!("mcp.{name}: {transport_name} server cannot set {field}"),
+            )
+            .with("server", name),
+        ));
     }
 
     validate_pass_env_and_env(&format!("mcp.{name}"), &server.pass_env, &server.env)?;
@@ -1783,33 +1701,6 @@ skills = ["cost-estimator"]
     }
 
     #[test]
-    fn fold_document_home_paths_preserves_comments_and_folds_boundaries() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("alice");
-        let sibling = tmp.path().join("alice2");
-        let skills_path = home.join(".agents/skills").display().to_string();
-        let profile_path = home.join(".claude-work").display().to_string();
-        let sibling_path = sibling.join("repo").display().to_string();
-
-        let raw = format!(
-            "# Top comment\n\
-             [skills]\n\
-             source = {skills_path:?} # inline comment\n\n\
-             [harnesses.claude-work]\n\
-             agent = \"claude\"\n\
-             config_dir = {profile_path:?}\n\n\
-             [bundles.demo]\n\
-             source = {sibling_path:?}\n"
-        );
-        let folded = fold_document_home_paths(&raw, &home).unwrap();
-        assert!(folded.contains("# Top comment"));
-        assert!(folded.contains("# inline comment"));
-        assert!(folded.contains("source = \"~/.agents/skills\""));
-        assert!(folded.contains("config_dir = \"~/.claude-work\""));
-        assert!(folded.contains(&format!("source = {sibling_path:?}")));
-    }
-
-    #[test]
     fn the_published_schema_matches_the_config() {
         let schema = schemars::generate::SchemaSettings::draft07()
             .into_generator()
@@ -1846,5 +1737,49 @@ skills = ["cost-estimator"]
                 assert!(err.to_string().contains(field), "{field} {bad}: {err}");
             }
         }
+    }
+
+    #[test]
+    fn fields_that_would_be_ignored_are_errors() {
+        for (server, field) in [
+            ("url = \"https://a.example\"\nargs = [\"x\"]", "args"),
+            (
+                "url = \"https://a.example\"\npass_env = [\"X\"]",
+                "pass_env",
+            ),
+            ("url = \"https://a.example\"\nenv = { A = \"b\" }", "env"),
+            ("command = \"x\"\nheaders = { A = \"b\" }", "headers"),
+            (
+                "command = \"x\"\nbearer_token_env = \"T\"",
+                "bearer_token_env",
+            ),
+            (
+                "command = \"x\"\nenv = { A = { from_env = \"B\", default = \"c\" } }",
+                "default",
+            ),
+        ] {
+            let err = Config::parse(&format!("[mcp.srv]\n{server}\n")).unwrap_err();
+            assert!(format!("{err:#}").contains(field), "{server}: {err:#}");
+        }
+    }
+
+    #[test]
+    fn disabled_root_harness_can_be_declared_by_a_scope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = Env::isolated(tmp.path());
+        let root = tmp.path().join("config.toml");
+        let scope = tmp.path().join("scope.toml");
+        fs::write(
+            &root,
+            "[include]\nscopes = [\"scope.toml\"]\n[harnesses]\nclaude = false\n",
+        )
+        .unwrap();
+        fs::write(&scope, "[harnesses]\nclaude = true\n").unwrap();
+        let (cfg, _) = Config::load_with_includes(&root, &env).unwrap();
+        assert_ne!(cfg.harness_scope("claude"), ROOT_SCOPE);
+
+        fs::write(&scope, "[skills]\nsource = \" \"\n").unwrap();
+        let err = Config::load_with_includes(&root, &env).unwrap_err();
+        assert!(format!("{err:#}").contains("scope.toml: skills.source"));
     }
 }

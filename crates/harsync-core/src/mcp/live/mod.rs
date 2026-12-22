@@ -20,6 +20,7 @@ use tokio::sync::Semaphore;
 use crate::config::{Config, EnvValue, McpServerConfig};
 use crate::lockfile::{EffectiveMcpServer, LockfileSet, resolve_effective_mcp_servers};
 use crate::mcp::plan::{McpChangeKind, plan_mcp_with_servers};
+use crate::mcp::redact::plaintext_secret_args;
 use crate::mcp::render::{canonical_value_hash, validate_server_for_client};
 use crate::paths::{Env, expand_home};
 use crate::resolve::{EnvNotice, Resolution};
@@ -82,7 +83,7 @@ pub enum FindingLevel {
 pub struct CheckFinding {
     /// Severity level.
     pub level: FindingLevel,
-    /// Short check identifier (`env`, `launch`, `pin`, `client`, `sync`, `home`, `live`, `tool-change`).
+    /// Short check identifier (`env`, `secret`, `launch`, `pin`, `client`, `sync`, `home`, `live`, `tool-change`).
     pub check: String,
     /// Optional target harness name.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -512,6 +513,17 @@ fn run_static_checks(
             check: "env".into(),
             target: None,
             message: format!("environment variable {var} is unset or empty"),
+        });
+    }
+
+    for arg in plaintext_secret_args(&server.args) {
+        findings.push(CheckFinding {
+            level: FindingLevel::Warning,
+            check: "secret".into(),
+            target: None,
+            message: format!(
+                "argument '{arg}' holds a credential in plain text; pass it through `pass_env` or `env` if the server allows"
+            ),
         });
     }
 
