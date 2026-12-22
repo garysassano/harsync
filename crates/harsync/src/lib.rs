@@ -729,24 +729,16 @@ fn cmd_mcp_backups_restore(args: &Cli, id: &str) -> anyhow::Result<ExitCode> {
     let store = StateStore::new(env.state_dir());
     let lock = store.try_lock()?;
     let mut state = store.recover_and_load(&lock)?;
-    let restored_path = restore_mcp_backup(id, &store, &lock, &mut state)?;
-    store.save_state(&lock, &state)?;
+    let restored = restore_mcp_backup(id, &store, &lock, &mut state)?;
 
     if args.json {
-        #[derive(Serialize)]
-        struct RestoreOutput {
-            id: String,
-            path: String,
-        }
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&RestoreOutput {
-                id: id.to_string(),
-                path: restored_path,
-            })?
-        );
+        println!("{}", serde_json::to_string_pretty(&restored)?);
     } else {
-        println!("Restored backup {id} to {restored_path}");
+        println!("Restored backup {id} to {}", restored.path);
+        println!(
+            "Undo with `harsync mcp backups restore {}`",
+            restored.undo_id
+        );
     }
     Ok(ExitCode::SUCCESS)
 }

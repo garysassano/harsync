@@ -601,3 +601,36 @@ codex = { instructions = false }
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn dry_run_reports_the_same_mcp_conflict_as_a_real_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(home.join(".agents/skills/one")).unwrap();
+    std::fs::write(home.join(".agents/skills/one/SKILL.md"), "one").unwrap();
+    std::fs::write(
+        home.join(".claude.json"),
+        r#"{"mcpServers":{"docs":{"command":"mine"}}}"#,
+    )
+    .unwrap();
+    let config = tmp.path().join("config.toml");
+    std::fs::write(
+        &config,
+        "[skills]\nsource = \"~/.agents/skills\"\n[harnesses]\nclaude = true\n[mcp.docs]\ncommand = \"theirs\"\n",
+    )
+    .unwrap();
+    for args in [&["apply", "--dry-run"][..], &["apply"][..]] {
+        let out = harsync_cmd()
+            .args(args)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("HARSYNC_CONFIG", &config)
+            .env("HARSYNC_STATE_DIR", tmp.path().join("state"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(stderr.contains("claude:docs"), "{args:?}: {stderr}");
+        assert!(!home.join(".claude/skills").exists(), "{args:?}");
+    }
+}
