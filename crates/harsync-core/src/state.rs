@@ -215,7 +215,15 @@ pub fn mcp_entry_key(path: &Path, name: &str) -> String {
 /// Exclusive process lock guard backed by `operation.lock`.
 #[derive(Debug)]
 pub struct OperationLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for OperationLock {
+    fn drop(&mut self) {
+        // Closing the file is not enough: a child process started meanwhile
+        // shares the lock until it has replaced its inherited descriptors.
+        let _ = self.file.unlock();
+    }
 }
 
 /// File-backed manager for `state.json`, `cache.json`, `pending.json`, and `operation.lock`.
@@ -269,7 +277,7 @@ impl StateStore {
             .with_context(|| format!("opening {}", self.lock_path().display()))?;
 
         match file.try_lock() {
-            Ok(()) => Ok(OperationLock { _file: file }),
+            Ok(()) => Ok(OperationLock { file }),
             Err(fs::TryLockError::WouldBlock) => Err(anyhow::Error::new(Coded::new(
                 Code::Locked,
                 "another harsync operation is running; retry when it completes",
