@@ -11,8 +11,8 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::Parser;
 use harsync_core::bundles::{
-    BundleCheckReport, BundleItemAction, BundleItemReport, discover_source, prune_removed_bundles,
-    remove_bundle, sync_bundle,
+    BundleItemAction, BundleItemReport, discover_source, prune_removed_bundles, remove_bundle,
+    update_bundles,
 };
 use harsync_core::config::{self, SchemaHeaderStatus};
 use harsync_core::doctor::{DoctorSeverity, run_doctor};
@@ -814,58 +814,26 @@ fn cmd_bundle_update(
     let (cfg, _) = Config::load_with_includes(&path, &env)?;
     let store = StateStore::new(env.state_dir());
 
-    for req in names {
-        if !cfg.bundles.contains_key(req) {
-            return Err(anyhow::Error::new(
-                Coded::new(Code::ConfigInvalid, format!("unknown bundle '{req}'"))
-                    .with("bundle", req.as_str()),
-            ));
-        }
-    }
-
-    let selected: Vec<(String, config::BundleConfig)> = cfg
-        .bundles
-        .iter()
-        .filter(|(n, _)| names.is_empty() || names.contains(n))
-        .map(|(n, b)| (n.clone(), b.clone()))
-        .collect();
-
-    if selected.is_empty() {
-        if args.json {
-            println!("[]");
-        } else {
-            println!("No bundles configured.");
-        }
-        return Ok(ExitCode::SUCCESS);
-    }
-
     let mut locks = LockfileSet::load_for_config(&cfg)?;
-    let mut reports: Vec<BundleCheckReport> = Vec::new();
-
-    if dry_run {
+    let reports = if dry_run {
         let mut state = store.load_readonly()?;
-        for (name, bundle) in &selected {
-            let rep = sync_bundle(
-                name, bundle, &cfg, &mut locks, &mut state, &env, true, force,
-            )?;
-            reports.push(rep);
-        }
+        update_bundles(names, &cfg, &mut locks, &mut state, &env, true, force)?
     } else {
         let lock = store.try_lock()?;
         let mut state = store.recover_and_load(&lock)?;
-        for (name, bundle) in &selected {
-            let rep = sync_bundle(
-                name, bundle, &cfg, &mut locks, &mut state, &env, false, force,
-            )?;
-            reports.push(rep);
-        }
+        let result = update_bundles(names, &cfg, &mut locks, &mut state, &env, false, force);
+        // Also after a failure, so bundles that were applied stay recorded.
         locks.save_all()?;
         store.save_state(&lock, &state)?;
-    }
+        result?
+    };
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&reports)?);
     } else {
+        if reports.is_empty() {
+            println!("No bundles configured.");
+        }
         for rep in &reports {
             let rev = if rep.commit.is_empty() {
                 "local".to_string()

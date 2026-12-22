@@ -83,7 +83,7 @@ harsync bundle remove team-pack
 harsync bundle prune --dry-run
 ```
 
-`harsync bundle update` unpacks selected skills and writes resolved bundle metadata and MCP definitions to the sibling `harsync.lock` without rewriting `config.toml`. Run `harsync apply` afterwards to fan changes out to your harnesses.
+`harsync bundle update` unpacks selected skills and writes resolved bundle metadata and MCP definitions to the sibling `harsync.lock` without rewriting `config.toml`. Every bundle is planned before anything is written, so a conflict in one leaves all of them as they were. Run `harsync apply` afterwards to fan changes out to your harnesses.
 
 `harsync bundle prune` cleans up after bundles you deleted from `config.toml`: it removes their unpacked skills, `harsync.lock` entries and state records, and leaves locally modified skills alone unless you pass `--force`. `harsync doctor` warns when such leftovers exist; `harsync bundle update` never deletes them.
 
