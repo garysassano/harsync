@@ -69,7 +69,7 @@ harsync mcp export
 harsync mcp export docs > mcp.json
 ```
 
-Convert an existing `mcp.json` file (or stdin via `-`) into copy-pasteable `[mcp.<name>]` TOML with `pass_env` and `bearer_token_env`:
+Convert an existing `mcp.json` file or OpenCode config (or stdin via `-`) into copy-pasteable `[mcp.<name>]` TOML with `pass_env` and `bearer_token_env`. Warnings on stderr name servers and fields that could not be carried over. Credentials in plain text are never copied; the output refers to an environment variable for you to set instead:
 
 ```sh
 harsync mcp import mcp.json

@@ -16,10 +16,7 @@ use harsync_core::bundles::{
 };
 use harsync_core::config::{self, SchemaHeaderStatus};
 use harsync_core::doctor::{DoctorSeverity, run_doctor};
-use harsync_core::engine::{
-    SyncOptions, build_status, export_portable_mcp_json, import_portable_mcp_json, plan_sync,
-    render_starter_config, run_sync,
-};
+use harsync_core::engine::{SyncOptions, build_status, plan_sync, render_starter_config, run_sync};
 use harsync_core::files::{Access, atomic_write};
 use harsync_core::instructions::InstructionAction;
 use harsync_core::lockfile::{LockfileSet, resolve_effective_mcp_servers};
@@ -29,6 +26,7 @@ use harsync_core::mcp::live::{
     CheckOptions, DEFAULT_LIVE_TIMEOUT, FindingLevel, check_mcp_servers, check_mcp_static,
 };
 use harsync_core::mcp::plan::{McpChangeKind, ParkedNotice, ResolutionSpec};
+use harsync_core::mcp::portable::{export_portable_mcp_json, import_portable_mcp_json};
 use harsync_core::skills::SkillEntryAction;
 use harsync_core::{Code, Coded, Config, Env, EnvNotice, StateStore, harnesses, resolve_targets};
 use serde::Serialize;
@@ -81,7 +79,7 @@ fn run(args: &Cli) -> anyhow::Result<ExitCode> {
                 names,
             } => cmd_mcp_check(args, *live, *accept_tools, *timeout, names),
             McpCommand::Export { names } => cmd_mcp_export(args, names),
-            McpCommand::Import { path } => cmd_mcp_import(path),
+            McpCommand::Import { path } => cmd_mcp_import(args, path),
             McpCommand::Backups { command } => match command {
                 BackupsCommand::List => cmd_mcp_backups_list(args),
                 BackupsCommand::Restore { id } => cmd_mcp_backups_restore(args, id),
@@ -691,7 +689,7 @@ fn cmd_mcp_export(args: &Cli, names: &[String]) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_mcp_import(path: &Path) -> anyhow::Result<ExitCode> {
+fn cmd_mcp_import(args: &Cli, path: &Path) -> anyhow::Result<ExitCode> {
     let raw = if path.as_os_str() == "-" {
         let mut buf = String::new();
         std::io::stdin()
@@ -701,8 +699,15 @@ fn cmd_mcp_import(path: &Path) -> anyhow::Result<ExitCode> {
     } else {
         fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?
     };
-    let toml_out = import_portable_mcp_json(&raw)?;
-    print!("{toml_out}");
+    let imported = import_portable_mcp_json(&raw)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&imported)?);
+    } else {
+        print!("{}", imported.toml);
+        for warning in &imported.warnings {
+            eprintln!("warning: {warning}");
+        }
+    }
     Ok(ExitCode::SUCCESS)
 }
 

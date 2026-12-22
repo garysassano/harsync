@@ -8,6 +8,7 @@ pub mod format_toml;
 pub mod format_yaml;
 pub mod live;
 pub mod plan;
+pub mod portable;
 pub mod redact;
 pub mod render;
 

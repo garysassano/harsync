@@ -72,29 +72,68 @@ fn looks_like_token_segment(seg: &str) -> bool {
         && seg.chars().any(|c| c.is_ascii_alphabetic())
 }
 
-/// Names the arguments of an MCP server that hold a credential in plain text,
-/// such as `--api-key <value>`, `--token=<value>` or `-e API_TOKEN=<value>`.
-pub fn plaintext_secret_args(args: &[String]) -> Vec<&str> {
+/// A credential in plain text among the arguments of an MCP server.
+struct SecretArg {
+    /// Option or variable that holds it, such as `--token`.
+    name: String,
+    /// Argument the value is in.
+    index: usize,
+    /// Where the value starts in that argument.
+    start: usize,
+}
+
+/// Finds credentials such as `--api-key <value>`, `--token=<value>` and
+/// `-e API_TOKEN=<value>`.
+fn find_secret_args(args: &[String]) -> Vec<SecretArg> {
     let mut found = Vec::new();
-    let mut args = args.iter().map(String::as_str).peekable();
-    while let Some(arg) = args.next() {
-        let (name, value) = match arg.split_once('=') {
-            Some((name, value)) => (name, Some(value)),
-            None if arg.starts_with("--") => (arg, args.next_if(|next| !next.starts_with('-'))),
+    for (at, arg) in args.iter().enumerate() {
+        let (name, index, start) = match arg.split_once('=') {
+            Some((name, _)) => (name, at, name.len() + 1),
+            None if arg.starts_with("--") => (arg.as_str(), at + 1, 0),
             None => continue,
+        };
+        let Some(value) = args.get(index).map(|arg| &arg[start..]) else {
+            continue;
         };
         let bare = name.trim_start_matches('-');
         let is_flag = bare.len() < name.len();
         let is_secret = is_sensitive_key(bare) || (is_flag && SECRET_FLAGS.contains(&bare));
         // `--max-tokens 4096` is a setting, not a credential.
-        let is_plain = |value: &str| {
-            !value.is_empty() && !is_pure_env_ref(value) && value.parse::<f64>().is_err()
-        };
-        if is_secret && value.is_some_and(is_plain) {
-            found.push(name);
+        let is_setting = value.parse::<f64>().is_ok();
+        let is_next_option = index > at && value.starts_with('-');
+        if is_secret
+            && !value.is_empty()
+            && !is_setting
+            && !is_next_option
+            && !is_pure_env_ref(value)
+        {
+            found.push(SecretArg {
+                name: name.to_string(),
+                index,
+                start,
+            });
         }
     }
     found
+}
+
+/// Names the arguments of an MCP server that hold a credential in plain text.
+pub fn plaintext_secret_args(args: &[String]) -> Vec<String> {
+    find_secret_args(args)
+        .into_iter()
+        .map(|arg| arg.name)
+        .collect()
+}
+
+/// Replaces credentials in plain text with a mask and names their arguments.
+pub fn mask_secret_args(args: &mut [String]) -> Vec<String> {
+    find_secret_args(args)
+        .into_iter()
+        .map(|secret| {
+            args[secret.index].replace_range(secret.start.., MASK);
+            secret.name
+        })
+        .collect()
 }
 
 #[cfg(test)]
