@@ -20,6 +20,7 @@ use harsync_core::engine::{
     SyncOptions, build_status, export_portable_mcp_json, import_portable_mcp_json, plan_sync,
     render_starter_config, run_sync,
 };
+use harsync_core::files::{Access, atomic_write};
 use harsync_core::instructions::InstructionAction;
 use harsync_core::lockfile::{LockfileSet, resolve_effective_mcp_servers};
 use harsync_core::mcp::apply::restore_mcp_backup;
@@ -29,7 +30,6 @@ use harsync_core::mcp::live::{
 };
 use harsync_core::mcp::plan::{McpChangeKind, ParkedNotice, ResolutionSpec};
 use harsync_core::skills::SkillEntryAction;
-use harsync_core::state::atomic_write_private;
 use harsync_core::{Code, Coded, Config, Env, EnvNotice, StateStore, harnesses, resolve_targets};
 use serde::Serialize;
 
@@ -124,10 +124,7 @@ fn cmd_init(args: &Cli, write: bool, force: bool) -> anyhow::Result<ExitCode> {
                 .with("path", target_path.display().to_string()),
             ));
         }
-        if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-        }
-        atomic_write_private(&target_path, starter.toml.as_bytes())?;
+        atomic_write(&target_path, starter.toml.as_bytes(), Access::Shared)?;
         if args.json {
             #[derive(Serialize)]
             struct InitWritten {
