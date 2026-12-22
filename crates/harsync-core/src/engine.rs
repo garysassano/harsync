@@ -20,7 +20,7 @@ use crate::mcp::plan::{
     McpChangeKind, McpEntryPlan, McpPlan, ParkedNotice, ResolutionSpec, plan_mcp,
 };
 use crate::mcp::render::validate_server_for_client;
-use crate::paths::{Env, expand_home, fold_home};
+use crate::paths::{Env, fold_home};
 use crate::resolve::{EnvNotice, Resolution, resolve_targets};
 use crate::skills::{SkillEntryAction, SkillsApplyReport, SkillsPlan, apply_skills, plan_skills};
 use crate::state::{OperationLock, State, StateStore};
@@ -890,9 +890,9 @@ pub fn render_starter_config(env: &Env, version: &str) -> StarterConfig {
     let mut detected = Vec::new();
     for spec in harnesses::built_in() {
         let root_dir = if let Some(cfg_dir) = spec.config_dir {
-            expand_home(cfg_dir, &env.home)
+            env.native_path(cfg_dir)
         } else {
-            let skills_path = expand_home(spec.skills_dir, &env.home);
+            let skills_path = env.native_path(spec.skills_dir);
             skills_path.parent().unwrap_or(&skills_path).to_path_buf()
         };
         if root_dir.exists() {

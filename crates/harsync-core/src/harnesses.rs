@@ -2,7 +2,7 @@
 //!
 //! Each [`HarnessSpec`] declares a harness's skill directory, additional scanned
 //! directories, global instructions file, MCP configuration path and wire format,
-//! and multi-account environment variable in one place so every subsystem agrees.
+//! and profile environment variable in one place so every subsystem agrees.
 
 use serde::Serialize;
 
@@ -39,7 +39,7 @@ pub enum EnvRefSyntax {
 /// Additional directory a harness scans for skills beyond its primary directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ScanPath {
-    /// Path relative to the user's home directory (using `~/`).
+    /// Directory, starting with `~/`.
     pub path: &'static str,
     /// Environment variables (most specific first) that disable scanning this path when truthy.
     pub off_when_env: &'static [&'static str],
@@ -48,7 +48,7 @@ pub struct ScanPath {
 /// Native MCP configuration metadata for a harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct McpSpec {
-    /// Default global MCP config file path (using `~/` or `$XDG_CONFIG_HOME`).
+    /// Default global MCP config file path.
     pub path: &'static str,
     /// Native file format.
     pub format: McpFormat,
@@ -66,6 +66,9 @@ pub struct HarnessSpec {
     /// Alternative names accepted as aliases.
     pub aliases: &'static [&'static str],
     /// Primary global skills directory.
+    ///
+    /// Like every path here it starts with `~/` or `$XDG_CONFIG_HOME/`; expand it
+    /// with [`Env::native_path`](crate::paths::Env::native_path).
     pub skills_dir: &'static str,
     /// Additional directories the harness scans automatically.
     pub also_scans: &'static [ScanPath],
@@ -73,7 +76,7 @@ pub struct HarnessSpec {
     pub one_skill_per_name: bool,
     /// Global instructions file path (e.g. `~/.claude/CLAUDE.md`), if supported.
     pub instructions_file: Option<&'static str>,
-    /// Default configuration root for multi-account targets (`[accounts.<name>]`).
+    /// Default configuration root, which a profile's `config_dir` replaces.
     pub config_dir: Option<&'static str>,
     /// Environment variable that overrides the harness's configuration root.
     pub env_var: Option<&'static str>,
@@ -127,7 +130,7 @@ const BUILT_IN_HARNESSES: &[HarnessSpec] = &[
     HarnessSpec {
         name: "opencode",
         aliases: &[],
-        skills_dir: "~/.config/opencode/skills",
+        skills_dir: "$XDG_CONFIG_HOME/opencode/skills",
         also_scans: &[
             ScanPath {
                 path: "~/.claude/skills",
@@ -139,11 +142,11 @@ const BUILT_IN_HARNESSES: &[HarnessSpec] = &[
             },
         ],
         one_skill_per_name: true,
-        instructions_file: Some("~/.config/opencode/AGENTS.md"),
-        config_dir: Some("~/.config/opencode"),
+        instructions_file: Some("$XDG_CONFIG_HOME/opencode/AGENTS.md"),
+        config_dir: Some("$XDG_CONFIG_HOME/opencode"),
         env_var: Some("OPENCODE_CONFIG_DIR"),
         mcp: Some(McpSpec {
-            path: "~/.config/opencode/opencode.json",
+            path: "$XDG_CONFIG_HOME/opencode/opencode.json",
             format: McpFormat::Jsonc,
             key_path: &["mcp", "servers"],
             env_ref: EnvRefSyntax::CurlyEnv,

@@ -148,7 +148,7 @@ pub fn resolve_targets(config: &Config, env: &Env) -> anyhow::Result<Resolution>
                 ),
             )
         })?;
-        let default_root_abs = expand_home(default_root, &env.home);
+        let default_root_abs = env.native_path(default_root);
         let profile_dir = expand_home(hcfg.config_dir.as_deref().unwrap_or(""), &env.home);
         if same_path(&profile_dir, &default_root_abs) {
             return Err(anyhow::Error::new(Coded::new(
@@ -243,7 +243,7 @@ fn resolve_plain_override(
     let Some(override_dir) = env.absolute_dir(env_var) else {
         return (None, None);
     };
-    let default_root = spec.config_dir.map(|d| expand_home(d, &env.home));
+    let default_root = spec.config_dir.map(|d| env.native_path(d));
 
     if default_root
         .as_deref()
@@ -295,8 +295,8 @@ fn default_mcp_or_root(spec: &HarnessSpec, env: &Env) -> PathBuf {
         return mcp;
     }
     spec.config_dir
-        .map(|d| expand_home(d, &env.home))
-        .unwrap_or_else(|| expand_home(spec.skills_dir, &env.home))
+        .map(|d| env.native_path(d))
+        .unwrap_or_else(|| env.native_path(spec.skills_dir))
 }
 
 fn resolve_plain_target(
@@ -308,14 +308,14 @@ fn resolve_plain_target(
     skills_source: Option<&Path>,
     env: &Env,
 ) -> anyhow::Result<ResolvedTarget> {
-    let default_root = spec.config_dir.map(|d| expand_home(d, &env.home));
+    let default_root = spec.config_dir.map(|d| env.native_path(d));
     let effective_root = override_dir
         .map(Path::to_path_buf)
         .or_else(|| default_root.clone());
 
     let skills_dir = match (override_dir, default_root.as_deref()) {
-        (Some(dir), Some(def)) => derive_skills_dir(spec, def, dir, &env.home),
-        _ => expand_home(spec.skills_dir, &env.home),
+        (Some(dir), Some(def)) => derive_skills_dir(spec, def, dir, env),
+        _ => env.native_path(spec.skills_dir),
     };
 
     let scan_paths = compute_scan_paths(
@@ -330,7 +330,7 @@ fn resolve_plain_target(
         compute_skills_enabled(hcfg.skills, skills_source, &skills_dir, &scan_paths);
 
     let instructions_file = spec.instructions_file.map(|raw| {
-        let default_instr = expand_home(raw, &env.home);
+        let default_instr = env.native_path(raw);
         match (override_dir, default_root.as_deref()) {
             (Some(dir), Some(def)) => relocate_if_inside(&default_instr, def, dir),
             _ => default_instr,
@@ -366,11 +366,8 @@ fn resolve_profile_target(
     skills_source: Option<&Path>,
     env: &Env,
 ) -> anyhow::Result<ResolvedTarget> {
-    let default_root = expand_home(
-        spec.config_dir.expect("profile agent has config_dir"),
-        &env.home,
-    );
-    let skills_dir = derive_skills_dir(spec, &default_root, profile_dir, &env.home);
+    let default_root = env.native_path(spec.config_dir.expect("profile agent has config_dir"));
+    let skills_dir = derive_skills_dir(spec, &default_root, profile_dir, env);
     let scan_paths = compute_scan_paths(
         spec,
         Some(&default_root),
@@ -383,7 +380,7 @@ fn resolve_profile_target(
         compute_skills_enabled(hcfg.skills, skills_source, &skills_dir, &scan_paths);
 
     let instructions_file = spec.instructions_file.map(|raw| {
-        let default_instr = expand_home(raw, &env.home);
+        let default_instr = env.native_path(raw);
         relocate_if_inside(&default_instr, &default_root, profile_dir)
     });
 
@@ -444,14 +441,14 @@ fn derive_skills_dir(
     spec: &HarnessSpec,
     default_root: &Path,
     target_root: &Path,
-    home: &Path,
+    env: &Env,
 ) -> PathBuf {
-    let primary = expand_home(spec.skills_dir, home);
+    let primary = env.native_path(spec.skills_dir);
     if let Ok(rel) = primary.strip_prefix(default_root) {
         return target_root.join(rel);
     }
     for scan in spec.also_scans {
-        let expanded = expand_home(scan.path, home);
+        let expanded = env.native_path(scan.path);
         if let Ok(rel) = expanded.strip_prefix(default_root) {
             return target_root.join(rel);
         }
@@ -476,7 +473,7 @@ fn compute_scan_paths(
     let mut out = Vec::new();
     push_unique_path(&mut out, skills_dir.to_path_buf());
 
-    let default_primary = expand_home(spec.skills_dir, &env.home);
+    let default_primary = env.native_path(spec.skills_dir);
     if let (Some(def), Some(_)) = (default_root, target_root) {
         if default_primary.strip_prefix(def).is_err() {
             push_unique_path(&mut out, default_primary);
@@ -495,7 +492,7 @@ fn compute_scan_paths(
         {
             agents_home.join("skills")
         } else {
-            expand_home(scan.path, &env.home)
+            env.native_path(scan.path)
         };
         let effective = match (default_root, target_root) {
             (Some(def), Some(dir)) => relocate_if_inside(&expanded, def, dir),
@@ -523,14 +520,12 @@ fn resolve_mcp_path(
     };
 
     if spec.name == "opencode" {
-        let dir = if let Some(root) = override_root {
-            root.to_path_buf()
-        } else if let Some(xdg) = env.absolute_dir("XDG_CONFIG_HOME") {
-            xdg.join("opencode")
-        } else {
-            env.home.join(".config").join("opencode")
+        let native = env.native_path(mcp.path);
+        let dir = match override_root {
+            Some(root) => root,
+            None => native.parent().unwrap_or(&native),
         };
-        return Ok(Some(resolve_opencode_jsonc_path(&dir)?));
+        return Ok(Some(resolve_opencode_jsonc_path(dir)?));
     }
 
     if let Some(root) = override_root
@@ -539,7 +534,7 @@ fn resolve_mcp_path(
         return Ok(Some(path));
     }
 
-    Ok(Some(expand_home(mcp.path, &env.home)))
+    Ok(Some(env.native_path(mcp.path)))
 }
 
 fn mcp_path_for_root(spec: &HarnessSpec, root: &Path) -> Option<PathBuf> {
@@ -921,5 +916,29 @@ config_dir = "~/.dsh-work"
         let err = resolve(true).unwrap_err();
         assert_eq!(crate::classify(&err).0, Code::EnvOverlap);
         assert!(resolve(false).is_ok());
+    }
+
+    #[test]
+    fn opencode_follows_xdg_config_home_for_every_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let xdg = tmp.path().join("xdg");
+        let cfg = Config::parse("[harnesses.opencode]\n").unwrap();
+        for (env, root) in [
+            (
+                Env::isolated(tmp.path()).with_var("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+                xdg.join("opencode"),
+            ),
+            (
+                Env::isolated(tmp.path()),
+                tmp.path().join(".config").join("opencode"),
+            ),
+        ] {
+            let res = resolve_targets(&cfg, &env).unwrap();
+            let target = res.get("opencode").unwrap();
+            assert_eq!(target.config_dir, Some(root.clone()));
+            assert_eq!(target.skills_dir, root.join("skills"));
+            assert_eq!(target.instructions_file, Some(root.join("AGENTS.md")));
+            assert_eq!(target.mcp_file, Some(root.join("opencode.json")));
+        }
     }
 }
