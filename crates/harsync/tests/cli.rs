@@ -634,3 +634,17 @@ fn dry_run_reports_the_same_mcp_conflict_as_a_real_run() {
         assert!(!home.join(".claude/skills").exists(), "{args:?}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn output_to_a_closed_pipe_is_not_an_error() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = harsync_cmd()
+        .arg("harnesses")
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+}

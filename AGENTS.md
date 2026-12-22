@@ -30,7 +30,7 @@ Workflows name actions by major version (`actions/checkout@v7`), and `.github/wo
 
 Release notes live only in GitHub releases; there is no CHANGELOG.md. They are written once, in the signed tag's message, and the release workflow copies them into the release.
 
-1. Bump `version` in the workspace `Cargo.toml`, the `harsync-core` requirement in `crates/harsync/Cargo.toml` and `metadata.harsync-version` in `skills/harsync/SKILL.md` (a test checks it); build so `Cargo.lock` follows. Commit as `chore(release): X.Y.Z` and push.
+1. Bump `version` in the workspace `Cargo.toml`, the `harsync-core` requirement in `crates/harsync/Cargo.toml`, `metadata.harsync-version` in `skills/harsync/SKILL.md` and the `#:schema` URLs in `README.md` and `docs/guides/configuration.md` (tests check these); build so `Cargo.lock` follows. Commit as `chore(release): X.Y.Z` and push.
 2. Wait for CI to pass on that commit.
 3. Write the notes: first line `harsync vX.Y.Z`, a blank line, then Markdown with `### Breaking changes`, `### Added`, `### Changed`, `### Fixed`, `### Security` as needed, written for users rather than as a commit list.
 4. Tag with **`--cleanup=verbatim`**, otherwise Git drops every line starting with `#` and the headings disappear:
