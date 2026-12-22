@@ -2,25 +2,32 @@
 //! `2025-11-25`), tool definition pinning (rug-pull detection), and token cost
 //! estimation.
 
-use std::collections::{BTreeMap, BTreeSet};
+mod http;
+mod launcher;
+mod protocol;
+mod stdio;
+
+use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Semaphore;
 
 use crate::config::{Config, EnvValue, McpServerConfig};
-use crate::lockfile::{LockfileSet, resolve_effective_mcp_servers};
+use crate::lockfile::{EffectiveMcpServer, LockfileSet, resolve_effective_mcp_servers};
 use crate::mcp::plan::{McpChangeKind, plan_mcp_with_servers};
 use crate::mcp::render::{canonical_value_hash, validate_server_for_client};
 use crate::paths::{Env, expand_home};
 use crate::resolve::{EnvNotice, Resolution};
 use crate::state::{Cache, State, ToolCostEntry};
+
+use protocol::Session;
+
+pub use launcher::check_launcher_pin;
 
 /// Modern MCP protocol version attempted first via `server/discover`.
 pub const LIVE_PROTOCOL_VERSION: &str = "2026-07-28";
@@ -30,11 +37,6 @@ pub const LEGACY_PROTOCOL_VERSION: &str = "2025-11-25";
 pub const DEFAULT_LIVE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Maximum concurrent live MCP probes.
 pub const LIVE_CONCURRENCY: usize = 4;
-const LIVE_GRACE: Duration = Duration::from_millis(500);
-const LIVE_MAX_PAGES: usize = 50;
-const LIVE_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
-const LIVE_STDERR_LINES: usize = 5;
-const LIVE_STDERR_LINE_MAX: usize = 200;
 
 /// Options controlling [`check_mcp_servers`].
 #[derive(Debug, Clone)]
@@ -149,23 +151,38 @@ pub fn check_mcp_static(
     let locks = LockfileSet::load_for_config(config)?;
     let effective = resolve_effective_mcp_servers(config, &locks)?;
 
-    let filter: BTreeSet<&str> = names.iter().map(String::as_str).collect();
-    for requested in &filter {
-        if !effective.contains_key(*requested) {
-            return Err(anyhow::Error::new(
-                crate::Coded::new(
-                    crate::Code::ConfigInvalid,
-                    format!("unknown MCP server '{requested}'"),
-                )
-                .with("server", *requested),
-            ));
-        }
-    }
+    let servers = static_reports(config, &effective, resolution, state, env, names)?;
+    let ok = servers.iter().all(|s| s.ok);
+    Ok(McpCheckReport {
+        servers,
+        ok,
+        pins_changed: false,
+        cache_changed: false,
+    })
+}
 
-    let sync_plan = plan_mcp_with_servers(config, &effective, resolution, state, &[]).ok();
-    let mut servers = Vec::new();
-    for (name, eff) in &effective {
-        if !filter.is_empty() && !filter.contains(name.as_str()) {
+/// Static checks of the named servers, or of all without names.
+fn static_reports(
+    config: &Config,
+    effective: &BTreeMap<String, EffectiveMcpServer>,
+    resolution: &Resolution,
+    state: &State,
+    env: &Env,
+    names: &[String],
+) -> anyhow::Result<Vec<ServerCheckReport>> {
+    if let Some(unknown) = names.iter().find(|name| !effective.contains_key(*name)) {
+        return Err(anyhow::Error::new(
+            crate::Coded::new(
+                crate::Code::ConfigInvalid,
+                format!("unknown MCP server '{unknown}'"),
+            )
+            .with("server", unknown.as_str()),
+        ));
+    }
+    let sync_plan = plan_mcp_with_servers(config, effective, resolution, state, &[]).ok();
+    let mut reports = Vec::new();
+    for (name, eff) in effective {
+        if !names.is_empty() && !names.contains(name) {
             continue;
         }
         let mut findings = Vec::new();
@@ -179,21 +196,14 @@ pub fn check_mcp_static(
             env,
             &mut findings,
         );
-        let ok = !findings.iter().any(|f| f.level == FindingLevel::Error);
-        servers.push(ServerCheckReport {
+        reports.push(ServerCheckReport {
             name: name.clone(),
-            ok,
+            ok: !findings.iter().any(|f| f.level == FindingLevel::Error),
             findings,
             live: None,
         });
     }
-    let ok = servers.iter().all(|s| s.ok);
-    Ok(McpCheckReport {
-        servers,
-        ok,
-        pins_changed: false,
-        cache_changed: false,
-    })
+    Ok(reports)
 }
 
 /// Runs static checks (and optional live probes) across configured MCP servers.
@@ -208,64 +218,27 @@ pub async fn check_mcp_servers(
     let locks = LockfileSet::load_for_config(config)?;
     let effective = resolve_effective_mcp_servers(config, &locks)?;
 
-    let filter: BTreeSet<&str> = opts.names.iter().map(String::as_str).collect();
-    for requested in &filter {
-        if !effective.contains_key(*requested) {
-            return Err(anyhow::Error::new(
-                crate::Coded::new(
-                    crate::Code::ConfigInvalid,
-                    format!("unknown MCP server '{requested}'"),
-                )
-                .with("server", *requested),
-            ));
-        }
-    }
-
     let mut pins_changed = state.reconcile_mcp_provenance(&effective);
-    let sync_plan = plan_mcp_with_servers(config, &effective, resolution, state, &[]).ok();
+    let mut reports: BTreeMap<String, ServerCheckReport> =
+        static_reports(config, &effective, resolution, state, env, &opts.names)?
+            .into_iter()
+            .map(|report| (report.name.clone(), report))
+            .collect();
 
-    let mut reports: BTreeMap<String, ServerCheckReport> = BTreeMap::new();
     let mut to_probe: Vec<(String, McpServerConfig)> = Vec::new();
-
-    for (name, eff) in &effective {
-        if !filter.is_empty() && !filter.contains(name.as_str()) {
-            continue;
-        }
-        let mut findings = Vec::new();
-        run_static_checks(
-            config,
-            name,
-            &eff.scope_id,
-            &eff.server,
-            resolution,
-            sync_plan.as_ref(),
-            env,
-            &mut findings,
-        );
-
-        let has_static_error = findings.iter().any(|f| f.level == FindingLevel::Error);
-        if opts.live {
-            if has_static_error {
-                findings.push(CheckFinding {
+    if opts.live {
+        for report in reports.values_mut() {
+            if report.ok {
+                to_probe.push((report.name.clone(), effective[&report.name].server.clone()));
+            } else {
+                report.findings.push(CheckFinding {
                     level: FindingLevel::Info,
                     check: "live".into(),
                     target: None,
                     message: "not probed live: fix the errors above first".into(),
                 });
-            } else {
-                to_probe.push((name.clone(), eff.server.clone()));
             }
         }
-
-        reports.insert(
-            name.clone(),
-            ServerCheckReport {
-                name: name.clone(),
-                ok: !has_static_error,
-                findings,
-                live: None,
-            },
-        );
     }
 
     let mut cache_changed = false;
@@ -637,68 +610,6 @@ fn run_static_checks(
     }
 }
 
-/// Checks whether common package/container launchers (`npx`, `uvx`, `pipx run`,
-/// `docker run`, `podman run`) pin an explicit version.
-pub fn check_launcher_pin(command: &str, args: &[String]) -> Option<String> {
-    let base = Path::new(command)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(command);
-
-    match base {
-        "npx" => {
-            let pkg = first_positional_arg(args)?;
-            let pinned = pkg
-                .rsplit_once('@')
-                .is_some_and(|(left, ver)| !left.is_empty() && !ver.is_empty() && ver != "latest");
-            (!pinned).then(|| format!("npx package '{pkg}' is not pinned to an exact version"))
-        }
-        "uvx" => {
-            let pkg = first_positional_arg(args)?;
-            let pinned = pkg.contains("==") || pkg.contains('@');
-            (!pinned).then(|| format!("uvx package '{pkg}' is not pinned to an exact version"))
-        }
-        "pipx" if args.first().map(String::as_str) == Some("run") => {
-            let pkg = first_positional_arg(&args[1..])?;
-            let pinned = pkg.contains("==") || pkg.contains('@');
-            (!pinned).then(|| format!("pipx package '{pkg}' is not pinned to an exact version"))
-        }
-        "docker" | "podman" if args.first().map(String::as_str) == Some("run") => {
-            let image = first_positional_arg(&args[1..])?;
-            if image.contains("@sha256:") {
-                None
-            } else {
-                Some(format!(
-                    "container image '{image}' is not pinned by @sha256 digest"
-                ))
-            }
-        }
-        _ => None,
-    }
-}
-
-fn first_positional_arg(args: &[String]) -> Option<&str> {
-    let mut skip_next = false;
-    for arg in args {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        if matches!(
-            arg.as_str(),
-            "--from" | "-p" | "--package" | "-e" | "--env" | "-v" | "--volume" | "--name"
-        ) {
-            skip_next = true;
-            continue;
-        }
-        if arg.starts_with('-') {
-            continue;
-        }
-        return Some(arg.as_str());
-    }
-    None
-}
-
 fn is_process_env_set(var: &str) -> bool {
     std::env::var(var).is_ok_and(|v| !v.is_empty())
 }
@@ -726,8 +637,6 @@ fn command_exists(raw: &str, expanded: &Path) -> bool {
     false
 }
 
-// --- Live probe transports ---
-
 enum ProbeOutcome {
     Connected {
         result: LiveProbeResult,
@@ -746,10 +655,21 @@ async fn probe_one_server(
     client_version: &str,
 ) -> ProbeOutcome {
     let secrets = collect_secret_values(server);
-    let outcome = if server.command.is_some() {
-        probe_stdio(server, home, timeout, client_version).await
+    let session = if server.command.is_some() {
+        stdio::probe(server, home, timeout, client_version, &secrets).await
     } else {
-        probe_http(server, timeout, client_version).await
+        http::probe(server, timeout, client_version).await
+    };
+    let outcome = match session {
+        Ok(Session::Connected {
+            result,
+            tool_hashes,
+        }) => ProbeOutcome::Connected {
+            result,
+            tool_hashes,
+        },
+        Ok(Session::Unauthorized(auth_metadata)) => ProbeOutcome::Unauthorized { auth_metadata },
+        Err(err) => ProbeOutcome::Failed(format!("{err:#}")),
     };
     redact_outcome(outcome, &secrets)
 }
@@ -765,6 +685,12 @@ fn collect_secret_values(server: &McpServerConfig) -> Vec<String> {
         if let Some(s) = resolved
             && s.len() >= 4
         {
+            // A server may quote only the credential of `Bearer <credential>`.
+            if let Some((_, credential)) = s.split_once(' ')
+                && credential.len() >= 4
+            {
+                values.push(credential.to_string());
+            }
             values.push(s);
         }
     }
@@ -822,922 +748,12 @@ fn redact_outcome(outcome: ProbeOutcome, secrets: &[String]) -> ProbeOutcome {
     }
 }
 
-async fn probe_stdio(
-    server: &McpServerConfig,
-    home: &Path,
-    timeout: Duration,
-    client_version: &str,
-) -> ProbeOutcome {
-    let cmd_raw = server.command.as_deref().unwrap_or_default();
-    let cmd_path = if cmd_raw.starts_with('~') {
-        expand_home(cmd_raw, home)
-    } else {
-        Path::new(cmd_raw).to_path_buf()
-    };
-
-    let mut command = tokio::process::Command::new(&cmd_path);
-    command
-        .args(&server.args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    for (k, v) in server.effective_env() {
-        match v {
-            EnvValue::Literal(s) => {
-                command.env(k, s);
-            }
-            EnvValue::FromEnv { from_env } => {
-                if let Ok(val) = std::env::var(&from_env) {
-                    command.env(k, val);
-                }
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    {
-        // SAFETY: `setpgid(0, 0)` is async-signal-safe and places the spawned
-        // child in its own process group so timeouts cleanly kill descendants.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setpgid(0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
-
-    let mut child = match command.spawn() {
-        Ok(c) => c,
-        Err(err) => return ProbeOutcome::Failed(format!("failed to start '{cmd_raw}': {err}")),
-    };
-
-    let pid = child.id();
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
-
-    // Capture up to the last 5 stderr lines in the background.
-    let stderr_task = tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr);
-        let mut tail: Vec<String> = Vec::new();
-        let mut line = String::new();
-        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                let capped: String = trimmed.chars().take(LIVE_STDERR_LINE_MAX).collect();
-                if tail.len() == LIVE_STDERR_LINES {
-                    tail.remove(0);
-                }
-                tail.push(capped);
-            }
-            line.clear();
-        }
-        tail
-    });
-
-    let mut stdout_reader = BufReader::new(stdout);
-    let probe_res =
-        run_stdio_protocol(&mut stdin, &mut stdout_reader, timeout, client_version).await;
-
-    // Teardown: close stdin -> grace -> SIGTERM -pgid -> grace -> SIGKILL -pgid.
-    drop(stdin);
-    stop_child_group(&mut child, pid).await;
-    let stderr_lines = stderr_task.await.unwrap_or_default();
-
-    match probe_res {
-        Ok((result, tool_hashes)) => ProbeOutcome::Connected {
-            result,
-            tool_hashes,
-        },
-        Err(err) => {
-            let mut msg = format!("{err:#}");
-            if !stderr_lines.is_empty() {
-                msg.push_str("\nstderr:\n  ");
-                msg.push_str(&stderr_lines.join("\n  "));
-            }
-            ProbeOutcome::Failed(msg)
-        }
-    }
-}
-
-fn modern_params(client_version: &str, cursor: Option<&str>) -> Value {
-    let mut map = serde_json::Map::new();
-    map.insert(
-        "_meta".into(),
-        json!({
-            "io.modelcontextprotocol/protocolVersion": LIVE_PROTOCOL_VERSION,
-            "io.modelcontextprotocol/clientInfo": { "name": "harsync", "version": client_version },
-            "io.modelcontextprotocol/clientCapabilities": {}
-        }),
-    );
-    if let Some(c) = cursor {
-        map.insert("cursor".into(), Value::String(c.to_string()));
-    }
-    Value::Object(map)
-}
-
-async fn run_stdio_protocol(
-    stdin: &mut tokio::process::ChildStdin,
-    stdout: &mut BufReader<tokio::process::ChildStdout>,
-    timeout: Duration,
-    client_version: &str,
-) -> anyhow::Result<(LiveProbeResult, BTreeMap<String, String>)> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    let discover_timeout = (timeout / 2).max(Duration::from_millis(200));
-
-    // Stage 1: modern `server/discover` (2026-07-28).
-    let discover_req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "server/discover",
-        "params": modern_params(client_version, None),
-    });
-    send_stdio_json(stdin, &discover_req).await?;
-
-    let mut next_id = 2u64;
-    let (protocol_version, server_name, server_version, has_tools) =
-        match read_stdio_response(stdout, 1, discover_timeout).await {
-            Ok(resp) => {
-                if let Some(err) = resp.get("error") {
-                    let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
-                    if (-32099..=-32020).contains(&code) {
-                        let msg = err
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("error");
-                        anyhow::bail!("MCP server/discover error {code}: {msg}");
-                    }
-                    // Fallback to legacy initialize.
-                    stdio_legacy_initialize(
-                        stdin,
-                        stdout,
-                        &mut next_id,
-                        deadline,
-                        client_version,
-                        false,
-                    )
-                    .await?
-                } else {
-                    parse_discover_result(resp.get("result"))?
-                }
-            }
-            Err(_) => {
-                // Silent legacy server OR slow-starting modern server: send
-                // `initialize` while still accepting a late `server/discover` (id 1).
-                stdio_legacy_initialize(stdin, stdout, &mut next_id, deadline, client_version, true)
-                    .await?
-            }
-        };
-
-    let (tool_names, tool_hashes, tool_tokens) = if has_tools {
-        let modern = protocol_version == LIVE_PROTOCOL_VERSION;
-        stdio_list_tools(
-            stdin,
-            stdout,
-            &mut next_id,
-            deadline,
-            modern,
-            client_version,
-        )
-        .await?
-    } else {
-        (Vec::new(), BTreeMap::new(), 0)
-    };
-
-    Ok((
-        LiveProbeResult {
-            protocol_version,
-            server_name,
-            server_version,
-            tool_names,
-            tool_tokens,
-            auth_metadata: None,
-        },
-        tool_hashes,
-    ))
-}
-
-async fn stdio_legacy_initialize(
-    stdin: &mut tokio::process::ChildStdin,
-    stdout: &mut BufReader<tokio::process::ChildStdout>,
-    next_id: &mut u64,
-    deadline: tokio::time::Instant,
-    client_version: &str,
-    accept_late_discover: bool,
-) -> anyhow::Result<(String, Option<String>, Option<String>, bool)> {
-    let id = *next_id;
-    *next_id += 1;
-    let req = json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": LEGACY_PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": { "name": "harsync", "version": client_version }
-        }
-    });
-    send_stdio_json(stdin, &req).await?;
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    let resp = if accept_late_discover {
-        let (got_id, val) = read_stdio_response_any(stdout, &[1, id], remaining).await?;
-        if got_id == 1 && val.get("error").is_none() {
-            return parse_discover_result(val.get("result"));
-        }
-        if got_id == 1 {
-            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-            read_stdio_response(stdout, id, rem).await?
-        } else {
-            val
-        }
-    } else {
-        read_stdio_response(stdout, id, remaining).await?
-    };
-    if let Some(err) = resp.get("error") {
-        let msg = err
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("error");
-        anyhow::bail!("MCP initialize failed: {msg}");
-    }
-    let parsed = parse_initialize_result(resp.get("result"))?;
-
-    let initialized = json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/initialized"
-    });
-    send_stdio_json(stdin, &initialized).await?;
-    Ok(parsed)
-}
-
-async fn stdio_list_tools(
-    stdin: &mut tokio::process::ChildStdin,
-    stdout: &mut BufReader<tokio::process::ChildStdout>,
-    next_id: &mut u64,
-    deadline: tokio::time::Instant,
-    modern: bool,
-    client_version: &str,
-) -> anyhow::Result<(Vec<String>, BTreeMap<String, String>, usize)> {
-    let mut cursor: Option<String> = None;
-    let mut names = Vec::new();
-    let mut hashes = BTreeMap::new();
-    let mut tokens = 0usize;
-
-    for _ in 0..LIVE_MAX_PAGES {
-        let id = *next_id;
-        *next_id += 1;
-        let params = if modern {
-            modern_params(client_version, cursor.as_deref())
-        } else {
-            match &cursor {
-                Some(c) => json!({ "cursor": c }),
-                None => json!({}),
-            }
-        };
-        let req = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/list",
-            "params": params,
-        });
-        send_stdio_json(stdin, &req).await?;
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let resp = read_stdio_response(stdout, id, remaining).await?;
-        if let Some(err) = resp.get("error") {
-            let msg = err
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("error");
-            anyhow::bail!("MCP tools/list failed: {msg}");
-        }
-        cursor = collect_tools_page(resp.get("result"), &mut names, &mut hashes, &mut tokens);
-        if cursor.is_none() {
-            break;
-        }
-    }
-
-    names.sort();
-    Ok((names, hashes, tokens))
-}
-
-async fn send_stdio_json(
-    stdin: &mut tokio::process::ChildStdin,
-    msg: &Value,
-) -> anyhow::Result<()> {
-    let mut line = serde_json::to_string(msg)?;
-    line.push('\n');
-    stdin.write_all(line.as_bytes()).await?;
-    stdin.flush().await?;
-    Ok(())
-}
-
-async fn read_stdio_response(
-    stdout: &mut BufReader<tokio::process::ChildStdout>,
-    want_id: u64,
-    timeout: Duration,
-) -> anyhow::Result<Value> {
-    let (_, val) = read_stdio_response_any(stdout, &[want_id], timeout).await?;
-    Ok(val)
-}
-
-async fn read_stdio_response_any(
-    stdout: &mut BufReader<tokio::process::ChildStdout>,
-    want_ids: &[u64],
-    timeout: Duration,
-) -> anyhow::Result<(u64, Value)> {
-    tokio::time::timeout(timeout, async {
-        let mut buf = Vec::new();
-        loop {
-            buf.clear();
-            let n = stdout.read_until(b'\n', &mut buf).await?;
-            if n == 0 {
-                anyhow::bail!("server closed stdout before responding");
-            }
-            if buf.len() > LIVE_MAX_MESSAGE_BYTES {
-                anyhow::bail!("MCP response exceeded 16 MiB limit");
-            }
-            let Ok(val) = serde_json::from_slice::<Value>(&buf) else {
-                // Ignore non-JSON log lines printed to stdout.
-                continue;
-            };
-            if let Some(id) = val.get("id").and_then(Value::as_u64)
-                && want_ids.contains(&id)
-            {
-                return Ok((id, val));
-            }
-        }
-    })
-    .await
-    .context("timed out waiting for MCP server response")?
-}
-
-async fn stop_child_group(child: &mut tokio::process::Child, pid: Option<u32>) {
-    if tokio::time::timeout(LIVE_GRACE, child.wait()).await.is_ok() {
-        return;
-    }
-    #[cfg(unix)]
-    if let Some(p) = pid {
-        let pgid = -(p as libc::pid_t);
-        // SAFETY: sending SIGTERM/SIGKILL to the child's own process group.
-        unsafe {
-            libc::kill(pgid, libc::SIGTERM);
-        }
-        if tokio::time::timeout(LIVE_GRACE, child.wait()).await.is_ok() {
-            return;
-        }
-        unsafe {
-            libc::kill(pgid, libc::SIGKILL);
-        }
-    }
-    let _ = pid;
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-}
-
-async fn probe_http(
-    server: &McpServerConfig,
-    timeout: Duration,
-    client_version: &str,
-) -> ProbeOutcome {
-    let url = server.url.as_deref().unwrap_or_default();
-    let client = match reqwest::Client::builder().timeout(timeout).build() {
-        Ok(c) => c,
-        Err(err) => return ProbeOutcome::Failed(format!("building HTTP client: {err}")),
-    };
-
-    let mut base_headers = reqwest::header::HeaderMap::new();
-    for (k, v) in &server.headers {
-        let resolved = match v {
-            EnvValue::Literal(s) => s.clone(),
-            EnvValue::FromEnv { from_env } => std::env::var(from_env).unwrap_or_default(),
-        };
-        if let (Ok(name), Ok(val)) = (
-            reqwest::header::HeaderName::from_bytes(k.as_bytes()),
-            reqwest::header::HeaderValue::from_str(&resolved),
-        ) {
-            base_headers.insert(name, val);
-        }
-    }
-    if let Some(var) = server.bearer_token_env.as_deref()
-        && let Ok(tok) = std::env::var(var)
-        && let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {tok}"))
-    {
-        base_headers.insert(reqwest::header::AUTHORIZATION, val);
-    }
-
-    let mut session_id: Option<String> = None;
-    let mut protocol_header: Option<String> = None;
-
-    // Stage 1: modern `server/discover`.
-    let discover_req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "server/discover",
-        "params": modern_params(client_version, None),
-    });
-
-    let stage1 = http_rpc(
-        &client,
-        url,
-        &base_headers,
-        &mut session_id,
-        Some(LIVE_PROTOCOL_VERSION),
-        "server/discover",
-        &discover_req,
-        Some(1),
-    )
-    .await;
-
-    let mut next_id = 2u64;
-    let handshake = match stage1 {
-        Ok(HttpRpcOutcome::Unauthorized(meta)) => {
-            return ProbeOutcome::Unauthorized {
-                auth_metadata: meta,
-            };
-        }
-        Ok(HttpRpcOutcome::Response(resp)) => {
-            if let Some(err) = resp.get("error") {
-                let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
-                if (-32099..=-32020).contains(&code) {
-                    let msg = err
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("error");
-                    return ProbeOutcome::Failed(format!(
-                        "MCP server/discover error {code}: {msg}"
-                    ));
-                }
-                http_legacy_initialize(
-                    &client,
-                    url,
-                    &base_headers,
-                    &mut session_id,
-                    &mut protocol_header,
-                    &mut next_id,
-                    client_version,
-                )
-                .await
-            } else {
-                parse_discover_result(resp.get("result")).map(Ok)
-            }
-        }
-        Ok(HttpRpcOutcome::FallbackStatus) => {
-            http_legacy_initialize(
-                &client,
-                url,
-                &base_headers,
-                &mut session_id,
-                &mut protocol_header,
-                &mut next_id,
-                client_version,
-            )
-            .await
-        }
-        Err(err) => return ProbeOutcome::Failed(format!("{err:#}")),
-    };
-
-    let (protocol_version, server_name, server_version, has_tools) = match handshake {
-        Ok(Ok(tuple)) => tuple,
-        Ok(Err(auth_meta)) => {
-            return ProbeOutcome::Unauthorized {
-                auth_metadata: auth_meta,
-            };
-        }
-        Err(err) => return ProbeOutcome::Failed(format!("{err:#}")),
-    };
-    protocol_header = Some(protocol_version.clone());
-
-    let mut names = Vec::new();
-    let mut hashes = BTreeMap::new();
-    let mut tokens = 0usize;
-
-    if has_tools {
-        let modern = protocol_version == LIVE_PROTOCOL_VERSION;
-        let mut cursor: Option<String> = None;
-        for _ in 0..LIVE_MAX_PAGES {
-            let id = next_id;
-            next_id += 1;
-            let params = if modern {
-                modern_params(client_version, cursor.as_deref())
-            } else {
-                match &cursor {
-                    Some(c) => json!({ "cursor": c }),
-                    None => json!({}),
-                }
-            };
-            let req = json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": "tools/list",
-                "params": params,
-            });
-            match http_rpc(
-                &client,
-                url,
-                &base_headers,
-                &mut session_id,
-                protocol_header.as_deref(),
-                "tools/list",
-                &req,
-                Some(id),
-            )
-            .await
-            {
-                Ok(HttpRpcOutcome::Response(resp)) => {
-                    if let Some(err) = resp.get("error") {
-                        let msg = err
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("error");
-                        close_http_session(&client, url, &base_headers, session_id.as_deref())
-                            .await;
-                        return ProbeOutcome::Failed(format!("MCP tools/list failed: {msg}"));
-                    }
-                    cursor = collect_tools_page(
-                        resp.get("result"),
-                        &mut names,
-                        &mut hashes,
-                        &mut tokens,
-                    );
-                    if cursor.is_none() {
-                        break;
-                    }
-                }
-                Ok(HttpRpcOutcome::Unauthorized(meta)) => {
-                    close_http_session(&client, url, &base_headers, session_id.as_deref()).await;
-                    return ProbeOutcome::Unauthorized {
-                        auth_metadata: meta,
-                    };
-                }
-                Ok(HttpRpcOutcome::FallbackStatus) => {
-                    close_http_session(&client, url, &base_headers, session_id.as_deref()).await;
-                    return ProbeOutcome::Failed("MCP tools/list returned HTTP 4xx".into());
-                }
-                Err(err) => {
-                    close_http_session(&client, url, &base_headers, session_id.as_deref()).await;
-                    return ProbeOutcome::Failed(format!("{err:#}"));
-                }
-            }
-        }
-    }
-
-    close_http_session(&client, url, &base_headers, session_id.as_deref()).await;
-    names.sort();
-
-    ProbeOutcome::Connected {
-        result: LiveProbeResult {
-            protocol_version,
-            server_name,
-            server_version,
-            tool_names: names,
-            tool_tokens: tokens,
-            auth_metadata: None,
-        },
-        tool_hashes: hashes,
-    }
-}
-
-enum HttpRpcOutcome {
-    Response(Value),
-    Unauthorized(Option<String>),
-    FallbackStatus,
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn http_rpc(
-    client: &reqwest::Client,
-    url: &str,
-    base_headers: &reqwest::header::HeaderMap,
-    session_id: &mut Option<String>,
-    protocol_version: Option<&str>,
-    method: &str,
-    body: &Value,
-    want_id: Option<u64>,
-) -> anyhow::Result<HttpRpcOutcome> {
-    let mut req = client
-        .post(url)
-        .headers(base_headers.clone())
-        .header("Accept", "application/json, text/event-stream")
-        .header("Mcp-Method", method)
-        .json(body);
-
-    if let Some(proto) = protocol_version {
-        req = req.header("MCP-Protocol-Version", proto);
-    }
-    if let Some(sid) = session_id.as_deref() {
-        req = req.header("Mcp-Session-Id", sid);
-    }
-
-    let resp = req.send().await.with_context(|| format!("POST {url}"))?;
-    if let Some(sid) = resp
-        .headers()
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-    {
-        *session_id = Some(sid.to_string());
-    }
-
-    let status = resp.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        let meta = resp
-            .headers()
-            .get(reqwest::header::WWW_AUTHENTICATE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(extract_resource_metadata);
-        return Ok(HttpRpcOutcome::Unauthorized(meta));
-    }
-    if status == reqwest::StatusCode::BAD_REQUEST {
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let text = resp.text().await.unwrap_or_default();
-        let parsed = if content_type.starts_with("text/event-stream") {
-            want_id.and_then(|id| parse_sse_response(&text, id).ok())
-        } else {
-            serde_json::from_str::<Value>(&text).ok()
-        };
-        if let Some(val) = parsed
-            && val.get("error").is_some()
-        {
-            return Ok(HttpRpcOutcome::Response(val));
-        }
-        return Ok(HttpRpcOutcome::FallbackStatus);
-    }
-    if matches!(
-        status,
-        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
-    ) {
-        return Ok(HttpRpcOutcome::FallbackStatus);
-    }
-    if !status.is_success() {
-        anyhow::bail!("HTTP {status} from {url}");
-    }
-
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let text = resp.text().await?;
-
-    if want_id.is_none() || text.trim().is_empty() {
-        return Ok(HttpRpcOutcome::Response(Value::Null));
-    }
-
-    if content_type.starts_with("text/event-stream") {
-        let target_id = want_id.unwrap();
-        let val = parse_sse_response(&text, target_id)?;
-        return Ok(HttpRpcOutcome::Response(val));
-    }
-
-    let val: Value = serde_json::from_str(&text).context("decoding JSON-RPC response")?;
-    Ok(HttpRpcOutcome::Response(val))
-}
-
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-async fn http_legacy_initialize(
-    client: &reqwest::Client,
-    url: &str,
-    base_headers: &reqwest::header::HeaderMap,
-    session_id: &mut Option<String>,
-    protocol_header: &mut Option<String>,
-    next_id: &mut u64,
-    client_version: &str,
-) -> anyhow::Result<Result<(String, Option<String>, Option<String>, bool), Option<String>>> {
-    let id = *next_id;
-    *next_id += 1;
-    let req = json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": LEGACY_PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": { "name": "harsync", "version": client_version }
-        }
-    });
-
-    match http_rpc(
-        client,
-        url,
-        base_headers,
-        session_id,
-        None,
-        "initialize",
-        &req,
-        Some(id),
-    )
-    .await?
-    {
-        HttpRpcOutcome::Unauthorized(meta) => Ok(Err(meta)),
-        HttpRpcOutcome::FallbackStatus => anyhow::bail!("MCP initialize rejected with HTTP 4xx"),
-        HttpRpcOutcome::Response(resp) => {
-            if let Some(err) = resp.get("error") {
-                let msg = err
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("error");
-                anyhow::bail!("MCP initialize failed: {msg}");
-            }
-            let parsed = parse_initialize_result(resp.get("result"))?;
-            *protocol_header = Some(parsed.0.clone());
-
-            let notif = json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/initialized"
-            });
-            let _ = http_rpc(
-                client,
-                url,
-                base_headers,
-                session_id,
-                protocol_header.as_deref(),
-                "notifications/initialized",
-                &notif,
-                None,
-            )
-            .await;
-            Ok(Ok(parsed))
-        }
-    }
-}
-
-async fn close_http_session(
-    client: &reqwest::Client,
-    url: &str,
-    base_headers: &reqwest::header::HeaderMap,
-    session_id: Option<&str>,
-) {
-    if let Some(sid) = session_id {
-        let _ = client
-            .delete(url)
-            .headers(base_headers.clone())
-            .header("Mcp-Session-Id", sid)
-            .send()
-            .await;
-    }
-}
-
-fn parse_sse_response(body: &str, want_id: u64) -> anyhow::Result<Value> {
-    let mut data_lines: Vec<&str> = Vec::new();
-    for line in body.lines().chain(std::iter::once("")) {
-        let trimmed = line.trim_end_matches('\r');
-        if trimmed.is_empty() {
-            if !data_lines.is_empty() {
-                let payload = data_lines.join("\n");
-                data_lines.clear();
-                if let Ok(val) = serde_json::from_str::<Value>(&payload)
-                    && val.get("id").and_then(Value::as_u64) == Some(want_id)
-                {
-                    return Ok(val);
-                }
-            }
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("data:") {
-            data_lines.push(rest.trim_start());
-        }
-    }
-    anyhow::bail!("SSE stream ended without matching JSON-RPC response id {want_id}")
-}
-
-fn extract_resource_metadata(header: &str) -> Option<String> {
-    let idx = header.find("resource_metadata=")?;
-    let rest = &header[idx + "resource_metadata=".len()..];
-    if let Some(quoted) = rest.strip_prefix('"') {
-        let end = quoted.find('"')?;
-        return Some(quoted[..end].to_string());
-    }
-    let end = rest.find([',', ' ']).unwrap_or(rest.len());
-    Some(rest[..end].to_string())
-}
-
-fn parse_discover_result(
-    result: Option<&Value>,
-) -> anyhow::Result<(String, Option<String>, Option<String>, bool)> {
-    let Some(obj) = result.and_then(Value::as_object) else {
-        anyhow::bail!("empty MCP server/discover result");
-    };
-    let supported = obj
-        .get("supportedVersions")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| {
-            arr.iter()
-                .any(|v| v.as_str() == Some(LIVE_PROTOCOL_VERSION))
-        });
-    if !supported {
-        anyhow::bail!("server/discover did not list {LIVE_PROTOCOL_VERSION} in supportedVersions");
-    }
-    let server_info = obj
-        .get("_meta")
-        .and_then(|m| m.get("io.modelcontextprotocol/serverInfo"))
-        .or_else(|| obj.get("serverInfo"));
-    let server_name = server_info
-        .and_then(|s| s.get("name"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let server_version = server_info
-        .and_then(|s| s.get("version"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let has_tools = obj
-        .get("capabilities")
-        .and_then(|c| c.get("tools"))
-        .is_some_and(|v| !v.is_null());
-    Ok((
-        LIVE_PROTOCOL_VERSION.to_string(),
-        server_name,
-        server_version,
-        has_tools,
-    ))
-}
-
-fn parse_initialize_result(
-    result: Option<&Value>,
-) -> anyhow::Result<(String, Option<String>, Option<String>, bool)> {
-    let Some(obj) = result.and_then(Value::as_object) else {
-        anyhow::bail!("empty MCP initialize result");
-    };
-    let proto = obj
-        .get("protocolVersion")
-        .and_then(Value::as_str)
-        .unwrap_or(LEGACY_PROTOCOL_VERSION)
-        .to_string();
-    let server_info = obj
-        .get("_meta")
-        .and_then(|m| m.get("io.modelcontextprotocol/serverInfo"))
-        .or_else(|| obj.get("serverInfo"));
-    let server_name = server_info
-        .and_then(|s| s.get("name"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let server_version = server_info
-        .and_then(|s| s.get("version"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let has_tools = obj
-        .get("capabilities")
-        .and_then(|c| c.get("tools"))
-        .is_some_and(|v| !v.is_null());
-    Ok((proto, server_name, server_version, has_tools))
-}
-
-fn collect_tools_page(
-    result: Option<&Value>,
-    names: &mut Vec<String>,
-    hashes: &mut BTreeMap<String, String>,
-    tokens: &mut usize,
-) -> Option<String> {
-    let obj = result?.as_object()?;
-    if let Some(tools) = obj.get("tools").and_then(Value::as_array) {
-        for tool in tools {
-            let Some(name) = tool.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            let desc = tool
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let schema = tool.get("inputSchema").unwrap_or(&Value::Null);
-            names.push(name.to_string());
-            hashes.insert(name.to_string(), canonical_tool_hash(name, desc, schema));
-            *tokens += estimate_tool_tokens(name, desc, schema);
-        }
-    }
-    obj.get("nextCursor")
-        .and_then(Value::as_str)
-        .filter(|c| !c.is_empty())
-        .map(str::to_string)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::resolve::resolve_targets;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    #[test]
-    fn launcher_pin_checks_uvx_npx_and_docker() {
-        assert!(check_launcher_pin("uvx", &["example-mcp-server==2.0.0".into()]).is_none());
-        assert!(check_launcher_pin("uvx", &["example-mcp-server".into()]).is_some());
-        assert!(check_launcher_pin("npx", &["-y".into(), "@scope/pkg@1.2.3".into()]).is_none());
-        assert!(check_launcher_pin("npx", &["-y".into(), "@scope/pkg@latest".into()]).is_some());
-        assert!(
-            check_launcher_pin("docker", &["run".into(), "ghcr.io/a/b@sha256:abcd".into()])
-                .is_none()
-        );
-        assert!(
-            check_launcher_pin("docker", &["run".into(), "ghcr.io/a/b:latest".into()]).is_some()
-        );
-    }
 
     #[test]
     fn tool_pin_baseline_detects_changes_and_accepts_when_requested() {
@@ -2154,5 +1170,125 @@ url = "{}/strict-modern"
             .as_str();
         assert!(msg.contains("-32020"), "unexpected msg: {msg}");
         assert!(msg.contains("HeaderMismatch"), "unexpected msg: {msg}");
+    }
+
+    async fn check_one(server: &str) -> ServerCheckReport {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config::parse(&format!("[harnesses.claude]\n[mcp.srv]\n{server}\n")).unwrap();
+        let env = Env::isolated(tmp.path());
+        let res = resolve_targets(&cfg, &env).unwrap();
+        let opts = CheckOptions {
+            live: true,
+            timeout: Duration::from_secs(4),
+            ..Default::default()
+        };
+        let mut report = check_mcp_servers(
+            &cfg,
+            &res,
+            &mut State::default(),
+            &mut Cache::default(),
+            &env,
+            &opts,
+        )
+        .await
+        .unwrap();
+        report.servers.remove(0)
+    }
+
+    fn live_message(report: &ServerCheckReport) -> &str {
+        let finding = report.findings.iter().find(|f| f.check == "live");
+        &finding.expect("live finding").message
+    }
+
+    #[tokio::test]
+    async fn event_stream_that_stays_open_does_not_block_the_probe() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = vec![0; 8192];
+                let mut len = 0;
+                while !request[..len].ends_with(b"}") {
+                    len += stream.read(&mut request[len..]).await.unwrap();
+                }
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": { "supportedVersions": [LIVE_PROTOCOL_VERSION], "capabilities": {} }
+                });
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+                let text = format!("{head}data: {reply}\n\n");
+                stream.write_all(text.as_bytes()).await.unwrap();
+                open.push(stream);
+            }
+        });
+        let started = std::time::Instant::now();
+        let report = check_one(&format!("url = \"http://{addr}/mcp\"")).await;
+        assert!(report.ok, "{report:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn credentials_are_not_sent_to_another_origin() {
+        let other = MockServer::start().await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(307).insert_header("Location", other.uri()))
+            .mount(&server)
+            .await;
+        let report = check_one(&format!(
+            "url = \"{}/mcp?key=url-secret\"\nheaders = {{ X-Custom = \"value\" }}",
+            server.uri()
+        ))
+        .await;
+        let message = live_message(&report);
+        assert!(
+            message.contains("307") && message.contains(&other.uri()),
+            "{message}"
+        );
+        assert!(!message.contains("url-secret"), "{message}");
+        assert!(other.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn header_that_cannot_be_sent_is_an_error() {
+        let report =
+            check_one("url = \"http://127.0.0.1:9/mcp\"\nheaders = { X-Custom = \"a\\nb\" }").await;
+        assert!(
+            live_message(&report).contains("headers.X-Custom"),
+            "{report:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn processes_left_behind_by_a_server_are_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("pid");
+        let script = format!("sleep 60 & echo $! > '{}'; exit 1", pid_file.display());
+        let started = std::time::Instant::now();
+        let report = check_one(&format!(
+            "command = \"/bin/sh\"\nargs = [\"-c\", {script:?}]"
+        ))
+        .await;
+        assert!(!report.ok, "{report:?}");
+        assert!(started.elapsed() < Duration::from_secs(6));
+
+        let pid = std::fs::read_to_string(pid_file).unwrap();
+        // A killed orphan can stay a zombie for a moment, which still accepts signals.
+        for _ in 0..50 {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", pid.trim()])
+                .output()
+                .unwrap();
+            let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if stat.is_empty() || stat.starts_with('Z') {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the server's child process is still running");
     }
 }

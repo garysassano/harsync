@@ -56,6 +56,10 @@ harsync mcp check --live --accept-tools docs
 
 Live checks pin canonical SHA-256 hashes of every tool definition in `~/.local/state/harsync/state.json` to flag unexpected tool description or schema changes (resetting pins automatically if a server's provenance changes between user and bundle), and cache approximate definition token costs in `~/.local/state/harsync/cache.json` so `harsync status` can display each server's context budget.
 
+A live check runs a stdio server in its own process group and stops the whole group afterwards. Over HTTP it follows redirects only within the same origin, because the configured headers may carry credentials; a redirect elsewhere is reported with its target so you can put that URL in the config. `--timeout` covers the whole conversation with one server.
+
+`harsync mcp check` also warns when a launcher runs whatever version is current: `npx`, `npm exec`, `bunx`, `pnpm dlx`, `yarn dlx`, `uvx`, `uv tool run` and `pipx run` need an exact version, `docker run` and `podman run` an image digest.
+
 ## Exporting and importing portable `mcp.json`
 
 Export your effective MCP servers (both user-declared and locked bundle servers) as standard `mcp.json` (`{"mcpServers": {...}}`) with `${VAR}` references for tools such as `openai/mcpfs` or external runners:
