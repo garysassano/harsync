@@ -1,51 +1,14 @@
+//! End-to-end teardown: nothing harsync created survives once it is undeclared.
+//!
+//! Unix only, because the assertions inspect symlinks.
+#![cfg(unix)]
+
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-/// Host environment variables that can redirect harness, git or XDG paths away
-/// from a test's temporary HOME. Cleared on every CLI test invocation.
-const HOST_HOME_VARS: &[&str] = &[
-    "CLAUDE_CONFIG_DIR",
-    "CODEX_HOME",
-    "COPILOT_HOME",
-    "GROK_HOME",
-    "HERMES_HOME",
-    "OPENCODE_CONFIG",
-    "OPENCODE_CONFIG_CONTENT",
-    "OPENCODE_CONFIG_DIR",
-    "PI_CODING_AGENT_DIR",
-    "PI_CONFIG_DIR",
-    "PI_CONFIG_FILES",
-    "PI_PROFILE",
-    "OMP_PROFILE",
-    "OMO_CODING_AGENT_DIR",
-    "SENPI_CODING_AGENT_DIR",
-    "OPENCLAW_CONFIG_PATH",
-    "OPENCLAW_HOME",
-    "OPENCLAW_PROFILE",
-    "OPENCLAW_STATE_DIR",
-    "CLINE_DIR",
-    "CLINE_DATA_DIR",
-    "CLINE_MCP_SETTINGS_PATH",
-    "GLAB_CONFIG_DIR",
-    "DSH_HOME",
-    "CLAW_CONFIG_HOME",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "XDG_CACHE_HOME",
-    "GIT_CONFIG_GLOBAL",
-    "HARSYNC_CONFIG",
-    "HARSYNC_STATE_DIR",
-];
-
-fn harsync_cmd() -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_harsync"));
-    for var in HOST_HOME_VARS {
-        cmd.env_remove(var);
-    }
-    cmd
-}
+use common::harsync_cmd;
 
 /// Recursively collects every entry name (files, symlinks, dirs) beneath `root`.
 fn walk_entries(root: &Path) -> Vec<PathBuf> {
@@ -94,7 +57,6 @@ fn assert_no_leftover_artifacts(dir: &Path) {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn full_lifecycle_leaves_zero_leftovers_in_sources_harnesses_and_state() {
     let base = std::env::temp_dir().join(format!(
@@ -470,7 +432,6 @@ omp = { instructions = false }
     let _ = fs::remove_dir_all(&base);
 }
 
-#[cfg(unix)]
 #[test]
 fn doctor_warns_on_orphan_bundle_and_bundle_prune_cleans_it_up() {
     let base = std::env::temp_dir().join(format!("harsync-orphan-bundle-{}", std::process::id()));
@@ -584,7 +545,6 @@ claude = true
     let _ = fs::remove_dir_all(&base);
 }
 
-#[cfg(unix)]
 #[test]
 fn cross_scope_orphan_lockfile_prune_preserves_active_scope_bundle() {
     let base = std::env::temp_dir().join(format!("harsync-cross-scope-{}", std::process::id()));
