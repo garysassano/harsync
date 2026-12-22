@@ -90,7 +90,7 @@ pub fn edit(
     edits: &NativeEdits,
 ) -> anyhow::Result<String> {
     // Validate syntax and duplicate keys up front before mutating.
-    let _ = parse(agent, format, key_path, raw)?;
+    let current = parse(agent, format, key_path, raw)?;
 
     let seed = if raw.trim().is_empty() { "{}\n" } else { raw };
     let opts = parse_options(format);
@@ -127,12 +127,11 @@ pub fn edit(
             for (name, change) in &edits.entries {
                 match change {
                     Some(entry) => {
-                        let cst_val = entry_to_cst(entry);
-                        if let Some(prop) = section_obj.get(name) {
-                            prop.set_value(cst_val);
-                        } else {
-                            section_obj.append(name, cst_val);
-                        }
+                        let wanted: Map<String, Value> = entry.clone().into_iter().collect();
+                        let old = current.entries.get(name).map(|old| {
+                            Value::Object(old.clone().into_iter().collect::<Map<_, _>>())
+                        });
+                        set_property(&section_obj, name, old.as_ref(), &Value::Object(wanted));
                     }
                     None => {
                         if let Some(prop) = section_obj.get(name) {
@@ -149,6 +148,32 @@ pub fn edit(
         rendered.push('\n');
     }
     Ok(rendered)
+}
+
+/// Sets `key` in `object` to `new`, touching only what differs from `old`, its
+/// present value, so that comments and layout inside it survive.
+fn set_property(object: &CstObject, key: &str, old: Option<&Value>, new: &Value) {
+    if old == Some(new) {
+        return;
+    }
+    let Some(property) = object.get(key) else {
+        object.append(key, serde_to_cst(new));
+        return;
+    };
+    if let (Some(Value::Object(old)), Value::Object(new), Some(nested)) =
+        (old, new, property.object_value())
+    {
+        for gone in old.keys().filter(|key| !new.contains_key(*key)) {
+            if let Some(property) = nested.get(gone) {
+                property.remove();
+            }
+        }
+        for (key, value) in new {
+            set_property(&nested, key, old.get(key), value);
+        }
+        return;
+    }
+    property.set_value(serde_to_cst(new));
 }
 
 fn navigate_section_cst(
@@ -287,14 +312,6 @@ fn ast_to_serde(value: &AstValue<'_>) -> Value {
     }
 }
 
-fn entry_to_cst(entry: &NativeEntry) -> CstInputValue {
-    let props = entry
-        .iter()
-        .map(|(k, v)| (k.clone(), serde_to_cst(v)))
-        .collect();
-    CstInputValue::Object(props)
-}
-
 fn serde_to_cst(value: &Value) -> CstInputValue {
     match value {
         Value::Null => CstInputValue::Null,
@@ -384,5 +401,45 @@ mod tests {
         let bad = r#"{"mcpServers": {"a": {"command": "x"}, "a": {"command": "y"}}}"#;
         let err = parse("claude", McpFormat::Json, &["mcpServers"], bad).unwrap_err();
         assert_eq!(crate::classify(&err).0, Code::ConfigInvalid);
+    }
+
+    #[test]
+    fn updating_an_entry_keeps_comments_and_untouched_fields_in_it() {
+        let raw = r#"{
+  "mcpServers": {
+    "docs": {
+      // why this version
+      "command": "npx",
+      "args": ["-y",   "pkg@1.0.0"], // pinned
+      "env": {
+        // from the vault
+        "KEY": "${KEY}",
+        "OLD": "x"
+      },
+      "gone": true
+    }
+  }
+}
+"#;
+        let entry = json!({
+            "command": "npx",
+            "args": ["-y", "pkg@1.0.0"],
+            "env": { "KEY": "${KEY}", "NEW": "y" },
+        });
+        let mut edits = NativeEdits::default();
+        edits.entries.insert(
+            "docs".into(),
+            Some(entry.as_object().unwrap().clone().into_iter().collect()),
+        );
+        let out = edit("claude", McpFormat::Jsonc, &["mcpServers"], raw, &edits).unwrap();
+        for kept in [
+            "// why this version",
+            r#""args": ["-y",   "pkg@1.0.0"], // pinned"#,
+            "// from the vault",
+        ] {
+            assert!(out.contains(kept), "{kept} missing from {out}");
+        }
+        let parsed = parse("claude", McpFormat::Json, &["mcpServers"], &out).unwrap();
+        assert_eq!(json!(parsed.entries["docs"]), entry);
     }
 }
