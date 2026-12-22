@@ -1,5 +1,5 @@
 //! Skill discovery, first-level `follow_source_links`, merge-mode symlink
-//! planning, safe orphan pruning, overlap detection, and target detachment.
+//! planning, safe orphan pruning and overlap detection.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -8,27 +8,12 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use serde::Serialize;
 
-use crate::config::Config;
+use crate::config::{Config, ROOT_SCOPE};
 use crate::harnesses;
 use crate::paths::{Env, canonical_or_clean, expand_home, lexical_clean, same_path, sha256_hex};
 use crate::resolve::{Resolution, ResolvedTarget};
 use crate::state::{SkillLinkRecord, State};
 use crate::{Code, Coded};
-
-/// Nested harness dotdirs skipped during recursive skill discovery.
-const TARGET_DOTDIRS: &[&str] = &[
-    ".agents",
-    ".claude",
-    ".codex",
-    ".config",
-    ".cursor",
-    ".gemini",
-    ".github",
-    ".kiro",
-    ".omp",
-    ".opencode",
-    ".pi",
-];
 
 /// A single skill discovered under `skills.source`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -144,13 +129,13 @@ pub enum SkillEntryAction {
 /// Planned skill operations for one configured target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TargetSkillsPlan {
-    /// Target name (harness or account).
+    /// Target name (harness or profile).
     pub target: String,
     /// Destination skills directory.
     pub target_dir: PathBuf,
     /// True when `skills = false` disables syncing on this target.
     pub disabled: bool,
-    /// True when orphan pruning was suppressed because `discovery.source_incomplete` is true.
+    /// True when orphan pruning was suppressed because the source's discovery is incomplete.
     pub prune_suppressed: bool,
     /// Whether `target_dir` will be created on apply.
     pub will_create_dir: bool,
@@ -159,6 +144,18 @@ pub struct TargetSkillsPlan {
 }
 
 impl TargetSkillsPlan {
+    /// A plan for a directory that harsync no longer links skills into.
+    fn detached(target: &str, target_dir: PathBuf, entries: Vec<SkillEntryAction>) -> Self {
+        Self {
+            target: target.to_string(),
+            target_dir,
+            disabled: true,
+            prune_suppressed: false,
+            will_create_dir: false,
+            entries,
+        }
+    }
+
     /// Returns true if applying this target plan will mutate the filesystem.
     pub fn has_changes(&self, force: bool) -> bool {
         (!self.disabled && self.will_create_dir)
@@ -199,8 +196,8 @@ pub struct NameCollisionWarning {
 /// Complete read-only plan for skill syncing across all configured targets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SkillsPlan {
-    /// Skill discovery output.
-    pub discovery: Discovery,
+    /// Skills discovered in each `[skills].source` in use, keyed by the scope that declares it.
+    pub sources: BTreeMap<String, Discovery>,
     /// Per-target plans in configured order.
     pub targets: Vec<TargetSkillsPlan>,
     /// Cross-target path overlap warnings.
@@ -222,17 +219,6 @@ pub struct SkillsApplyReport {
     pub skipped_conflicts: usize,
     /// Number of unchanged skills.
     pub unchanged: usize,
-}
-
-/// Summary of detaching `harsync`-owned links from a target directory.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
-pub struct DetachReport {
-    /// True when detachment was skipped because another enabled target shares the folder.
-    pub shared_noop: bool,
-    /// Entry names removed.
-    pub removed: Vec<String>,
-    /// Entry names preserved (local directories or external symlinks).
-    pub kept: Vec<String>,
 }
 
 /// Discovers skills inside `source_dir`, optionally following safe first-level symlinks.
@@ -441,7 +427,7 @@ fn walk_directory(
 
     for child in children {
         let child_name = child.file_name().to_string_lossy().into_owned();
-        if child_name.starts_with('.') || TARGET_DOTDIRS.contains(&child_name.as_str()) {
+        if child_name.starts_with('.') {
             continue;
         }
         let child_real = real_dir.join(&child_name);
@@ -460,171 +446,168 @@ fn walk_directory(
     Ok(())
 }
 
-/// Builds a pure read-only [`SkillsPlan`] across all targets in `config.skills`.
+/// Builds a pure read-only [`SkillsPlan`] across all targets.
+///
+/// Returns `None` when no scope declares `[skills]` and no recorded link is left
+/// to clean up.
 pub fn plan_skills(
     config: &Config,
     resolution: &Resolution,
     state: &State,
     env: &Env,
 ) -> anyhow::Result<Option<SkillsPlan>> {
-    let Some(skills_cfg) = &config.skills else {
+    let declared = config.skills.is_some() || !config.provenance.scope_skills.is_empty();
+    if !declared && state.skills.values().all(BTreeMap::is_empty) {
         return Ok(None);
-    };
+    }
 
-    let source_dir = expand_home(&skills_cfg.source, &env.home);
-    let resolved_targets: Vec<&ResolvedTarget> = resolution.targets.values().collect();
-
-    let active_dirs: Vec<PathBuf> = resolved_targets
-        .iter()
-        .filter(|t| t.skills_enabled)
-        .map(|t| t.skills_dir.clone())
+    let active: Vec<&ResolvedTarget> = resolution
+        .targets
+        .values()
+        .filter(|t| t.skills_enabled && config.skills_for_scope(&t.scope_id).is_some())
         .collect();
+    let active_dirs: Vec<PathBuf> = active.iter().map(|t| t.skills_dir.clone()).collect();
 
-    let discovery = discover_skills(&source_dir, skills_cfg.follow_source_links, &active_dirs)?;
-
-    let skill_map: BTreeMap<&str, &DiscoveredSkill> = discovery
-        .skills
-        .iter()
-        .map(|s| (s.name.as_str(), s))
-        .collect();
-
-    let mut target_plans = Vec::new();
-    let mut scope_discoveries: BTreeMap<String, Discovery> = BTreeMap::new();
-    for target in &resolved_targets {
-        let owned = state.skills.get(&target.name);
-        if !target.skills_enabled {
-            let entries = plan_detached_owned_prunes(&target.skills_dir, owned, &active_dirs);
-            target_plans.push(TargetSkillsPlan {
-                target: target.name.clone(),
-                target_dir: target.skills_dir.clone(),
-                disabled: true,
-                prune_suppressed: false,
-                will_create_dir: false,
-                entries,
-            });
-            continue;
+    let mut sources: BTreeMap<String, Discovery> = BTreeMap::new();
+    let root_scope = config.skills.as_ref().map(|_| ROOT_SCOPE);
+    for scope_id in root_scope
+        .into_iter()
+        .chain(active.iter().map(|t| t.scope_id.as_str()))
+    {
+        if let Some(skills) = config.skills_for_scope(scope_id)
+            && !sources.contains_key(scope_id)
+        {
+            let source_dir = expand_home(&skills.source, &env.home);
+            let discovery = discover_skills(&source_dir, skills.follow_source_links, &active_dirs)?;
+            sources.insert(scope_id.to_string(), discovery);
         }
+    }
 
-        let Some(target_skills_cfg) = config.skills_for_scope(&target.scope_id) else {
-            // Isolated scope with no [skills] declaration: never leak root skills into it.
-            let entries = plan_detached_owned_prunes(&target.skills_dir, owned, &active_dirs);
-            target_plans.push(TargetSkillsPlan {
-                target: target.name.clone(),
-                target_dir: target.skills_dir.clone(),
-                disabled: true,
-                prune_suppressed: false,
-                will_create_dir: false,
-                entries,
-            });
-            continue;
-        };
-        if target.scope_id == crate::config::ROOT_SCOPE {
-            let plan = plan_single_target(
-                target,
-                &source_dir,
-                &skill_map,
-                owned,
-                discovery.source_incomplete,
-            )?;
-            target_plans.push(plan);
-        } else {
-            let scope_source = expand_home(&target_skills_cfg.source, &env.home);
-            if !scope_discoveries.contains_key(&target.scope_id) {
-                let d = discover_skills(
-                    &scope_source,
-                    target_skills_cfg.follow_source_links,
-                    &active_dirs,
-                )?;
-                scope_discoveries.insert(target.scope_id.clone(), d);
+    // Links are never pruned from a directory that is itself a skills source or
+    // that another target still links into.
+    let mut dirs_in_use = active_dirs;
+    dirs_in_use.extend(sources.values().map(|d| d.source_dir.clone()));
+
+    let mut targets = Vec::new();
+    for target in resolution.targets.values() {
+        let is_active = active.iter().any(|t| t.name == target.name);
+        let mut owned_here = BTreeMap::new();
+        let mut detached = Vec::new();
+        for (dir, records) in records_by_dir(state.skills.get(&target.name)) {
+            if is_active && same_path(&dir, &target.skills_dir) {
+                owned_here = records;
+            } else if !is_active || target.is_profile {
+                // Only a config edit moves a profile. A plain harness also moves
+                // while an environment variable redirects it, so its links in the
+                // usual directory stay.
+                detached.push(plan_detached_target(
+                    &target.name,
+                    dir,
+                    &records,
+                    &dirs_in_use,
+                ));
             }
-            let scope_disc = &scope_discoveries[&target.scope_id];
-            let scope_skill_map: BTreeMap<&str, &DiscoveredSkill> = scope_disc
-                .skills
-                .iter()
-                .map(|s| (s.name.as_str(), s))
-                .collect();
-            let plan = plan_single_target(
+        }
+
+        if !is_active && detached.is_empty() {
+            detached.push(TargetSkillsPlan::detached(
+                &target.name,
+                target.skills_dir.clone(),
+                Vec::new(),
+            ));
+        }
+        // Before the live plan, because applying these clears the target's records.
+        targets.extend(detached);
+
+        if is_active {
+            targets.push(plan_single_target(
                 target,
-                &scope_source,
-                &scope_skill_map,
-                owned,
-                scope_disc.source_incomplete,
-            )?;
-            target_plans.push(plan);
+                &sources[&target.scope_id],
+                &owned_here,
+            )?);
         }
     }
 
-    // Also prune owned skill symlinks for targets previously managed in state
-    // that were removed from `[harnesses]`.
-    for (old_target, old_owned) in &state.skills {
-        if resolution.targets.contains_key(old_target) || old_owned.is_empty() {
+    // Targets that were removed from `[harnesses]`.
+    for (name, records) in &state.skills {
+        if resolution.targets.contains_key(name) {
             continue;
         }
-        let Some(target_dir) = old_owned
-            .values()
-            .next()
-            .and_then(|rec| Path::new(&rec.target_path).parent())
-            .map(Path::to_path_buf)
-        else {
-            continue;
-        };
-        let entries = plan_detached_owned_prunes(&target_dir, Some(old_owned), &active_dirs);
-        if !entries.is_empty() {
-            target_plans.push(TargetSkillsPlan {
-                target: old_target.clone(),
-                target_dir,
-                disabled: true,
-                prune_suppressed: false,
-                will_create_dir: false,
-                entries,
-            });
-        }
+        targets.extend(
+            records_by_dir(Some(records))
+                .into_iter()
+                .map(|(dir, records)| plan_detached_target(name, dir, &records, &dirs_in_use)),
+        );
     }
 
-    let overlaps = detect_overlaps(&resolved_targets, &source_dir);
-    let name_collisions = detect_name_collisions(&discovery.skills);
+    let overlaps = detect_overlaps(&active);
+    let name_collisions = sources
+        .values()
+        .flat_map(|d| detect_name_collisions(&d.skills))
+        .collect();
 
     Ok(Some(SkillsPlan {
-        discovery,
-        targets: target_plans,
+        sources,
+        targets,
         overlaps,
         name_collisions,
     }))
 }
 
-fn plan_detached_owned_prunes(
-    target_dir: &Path,
-    owned: Option<&BTreeMap<String, SkillLinkRecord>>,
-    active_dirs: &[PathBuf],
-) -> Vec<SkillEntryAction> {
-    let Some(owned) = owned else {
-        return Vec::new();
-    };
-    if owned.is_empty() || active_dirs.iter().any(|dir| same_path(dir, target_dir)) {
-        return Vec::new();
-    }
-    let mut entries = Vec::new();
-    for name in owned.keys() {
-        let entry_path = target_dir.join(name);
-        if fs::symlink_metadata(&entry_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            entries.push(SkillEntryAction::Prune {
-                name: name.clone(),
-                reason: "owned link in disabled or auto-scanned skill target".to_string(),
-            });
+/// Groups recorded links by the directory they were created in.
+fn records_by_dir(
+    records: Option<&BTreeMap<String, SkillLinkRecord>>,
+) -> BTreeMap<PathBuf, BTreeMap<String, SkillLinkRecord>> {
+    let mut by_dir: BTreeMap<PathBuf, BTreeMap<String, SkillLinkRecord>> = BTreeMap::new();
+    for (name, record) in records.into_iter().flatten() {
+        if let Some(dir) = Path::new(&record.target_path).parent() {
+            by_dir
+                .entry(dir.to_path_buf())
+                .or_default()
+                .insert(name.clone(), record.clone());
         }
     }
-    entries.sort_by(|a, b| entry_name(a).cmp(entry_name(b)));
-    entries
+    by_dir
+}
+
+/// Plans removal of recorded links from a directory the target no longer uses.
+///
+/// A link the user has since pointed somewhere else is theirs and stays.
+fn plan_detached_target(
+    target: &str,
+    dir: PathBuf,
+    records: &BTreeMap<String, SkillLinkRecord>,
+    dirs_in_use: &[PathBuf],
+) -> TargetSkillsPlan {
+    let mut entries = Vec::new();
+    if !dirs_in_use.iter().any(|used| same_path(used, &dir)) {
+        for (name, record) in records {
+            let is_ours = resolve_symlink_destination(&dir.join(name))
+                .is_some_and(|dest| same_path(&dest, Path::new(&record.source_path)));
+            if is_ours {
+                entries.push(SkillEntryAction::Prune {
+                    name: name.clone(),
+                    reason: "this target no longer needs the link".to_string(),
+                });
+            }
+        }
+    }
+    TargetSkillsPlan::detached(target, dir, entries)
 }
 
 fn plan_single_target(
     target: &ResolvedTarget,
-    source_dir: &Path,
-    desired: &BTreeMap<&str, &DiscoveredSkill>,
-    owned: Option<&BTreeMap<String, SkillLinkRecord>>,
-    source_incomplete: bool,
+    discovery: &Discovery,
+    owned: &BTreeMap<String, SkillLinkRecord>,
 ) -> anyhow::Result<TargetSkillsPlan> {
     let target_dir = &target.skills_dir;
+    let source_dir = discovery.source_dir.as_path();
+    let source_incomplete = discovery.source_incomplete;
+    let desired: BTreeMap<&str, &DiscoveredSkill> = discovery
+        .skills
+        .iter()
+        .map(|s| (s.name.as_str(), s))
+        .collect();
     let mut entries = Vec::new();
 
     // Check target root: missing dir -> will_create_dir; broken link or non-dir -> error.
@@ -677,7 +660,7 @@ fn plan_single_target(
             }
             seen_on_disk.insert(name.clone());
             let entry_path = target_dir.join(&name);
-            let is_owned = owned.is_some_and(|m| m.contains_key(&name));
+            let is_owned = owned.contains_key(&name);
 
             if let Some(skill) = desired.get(name.as_str()) {
                 entries.push(classify_desired_entry(
@@ -702,9 +685,9 @@ fn plan_single_target(
     }
 
     for (name, skill) in desired {
-        if !seen_on_disk.contains(*name) {
+        if !seen_on_disk.contains(name) {
             entries.push(SkillEntryAction::Link {
-                name: (*name).to_string(),
+                name: name.to_string(),
                 source_path: skill.source_path.clone(),
             });
         }
@@ -836,21 +819,14 @@ pub fn apply_skills(
 
     for target_plan in &plan.targets {
         if target_plan.disabled {
-            let mut pruned_any = false;
             for entry in &target_plan.entries {
                 if let SkillEntryAction::Prune { name, .. } = entry {
                     let link_path = target_plan.target_dir.join(name);
                     remove_symlink(&link_path)?;
-                    if let Some(owned) = state.skills.get_mut(&target_plan.target) {
-                        owned.remove(name);
-                    }
                     report.pruned += 1;
-                    pruned_any = true;
                 }
             }
-            if pruned_any || state.skills.contains_key(&target_plan.target) {
-                state.skills.remove(&target_plan.target);
-            }
+            state.skills.remove(&target_plan.target);
             continue;
         }
         if target_plan.will_create_dir {
@@ -941,81 +917,6 @@ pub fn apply_skills(
     Ok(report)
 }
 
-/// Detaches `harsync`-owned skill links from `target_name` (for example when
-/// `skills = false` is set), preserving local entries, external links, and
-/// shared directories kept by another enabled target.
-pub fn detach_skills_target(
-    target_name: &str,
-    config: &Config,
-    resolution: &Resolution,
-    state: &mut State,
-    env: &Env,
-) -> anyhow::Result<DetachReport> {
-    let target = resolution.get(target_name).ok_or_else(|| {
-        Coded::new(
-            Code::HarnessNotFound,
-            format!("unknown target '{target_name}'"),
-        )
-    })?;
-
-    // No-op if another enabled harness shares the same canonical folder.
-    for other in resolution.targets.values() {
-        if other.name != target.name
-            && other.skills_enabled
-            && same_path(&other.skills_dir, &target.skills_dir)
-        {
-            return Ok(DetachReport {
-                shared_noop: true,
-                removed: Vec::new(),
-                kept: Vec::new(),
-            });
-        }
-    }
-
-    let source_dir = config
-        .skills
-        .as_ref()
-        .map(|s| expand_home(&s.source, &env.home));
-
-    let mut report = DetachReport::default();
-    if !target.skills_dir.is_dir() {
-        state.skills.remove(&target.name);
-        return Ok(report);
-    }
-
-    let owned = state.skills.get(&target.name).cloned().unwrap_or_default();
-    let mut entries: Vec<_> = fs::read_dir(&target.skills_dir)
-        .with_context(|| format!("reading {}", target.skills_dir.display()))?
-        .filter_map(Result::ok)
-        .collect();
-    entries.sort_by_key(|e| e.file_name());
-
-    for entry in entries {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
-            continue;
-        }
-        let path = target.skills_dir.join(&name);
-        let Ok(lmeta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let is_owned = owned.contains_key(&name);
-        let into_source = source_dir
-            .as_deref()
-            .is_some_and(|src| links_into_source(&path, src));
-
-        if lmeta.file_type().is_symlink() && (is_owned || into_source) {
-            remove_symlink(&path)?;
-            report.removed.push(name);
-        } else {
-            report.kept.push(name);
-        }
-    }
-
-    state.skills.remove(&target.name);
-    Ok(report)
-}
-
 /// Replaces an existing local directory, file, or foreign symlink with a link
 /// via atomic park-and-rollback so a failed link creation never loses data.
 fn replace_with_link_safely(link_path: &Path, source_path: &Path) -> anyhow::Result<()> {
@@ -1058,25 +959,10 @@ fn replace_with_link_safely(link_path: &Path, source_path: &Path) -> anyhow::Res
     Ok(())
 }
 
-fn detect_overlaps(targets: &[&ResolvedTarget], source_dir: &Path) -> Vec<OverlapWarning> {
-    let enabled: Vec<&ResolvedTarget> = targets
-        .iter()
-        .copied()
-        .filter(|t| t.skills_enabled)
-        .collect();
+fn detect_overlaps(enabled: &[&ResolvedTarget]) -> Vec<OverlapWarning> {
     let mut warnings = Vec::new();
 
     for (i, a) in enabled.iter().enumerate() {
-        // Warn if a target's primary directory IS the source directory itself.
-        if same_path(&a.skills_dir, source_dir) {
-            warnings.push(OverlapWarning {
-                target: a.name.clone(),
-                other_target: "source".into(),
-                path: a.skills_dir.clone(),
-                reason: "target skills directory is the same as skills.source; remove it from skills.targets".into(),
-            });
-        }
-
         for b in enabled.iter().skip(i + 1) {
             if same_path(&a.skills_dir, &b.skills_dir) {
                 warnings.push(OverlapWarning {
@@ -1094,7 +980,7 @@ fn detect_overlaps(targets: &[&ResolvedTarget], source_dir: &Path) -> Vec<Overla
             // `one_skill_per_name` runtimes deduplicate identical skills cleanly.
             continue;
         }
-        for b in &enabled {
+        for b in enabled {
             if a.name == b.name || same_path(&a.skills_dir, &b.skills_dir) {
                 continue;
             }
@@ -1338,10 +1224,9 @@ follow_source_links = true
         let mut state = State::default();
 
         let plan = plan_skills(&cfg, &res, &state, &env).unwrap().unwrap();
-        assert!(!plan.discovery.source_incomplete);
-        assert_eq!(plan.discovery.skills.len(), 2);
-        let diag = plan
-            .discovery
+        assert!(!plan.sources[ROOT_SCOPE].source_incomplete);
+        assert_eq!(plan.sources[ROOT_SCOPE].skills.len(), 2);
+        let diag = plan.sources[ROOT_SCOPE]
             .skills
             .iter()
             .find(|s| s.name == "my-diagrams")
@@ -1353,7 +1238,7 @@ follow_source_links = true
         // Break the linked external repo -> discovery is incomplete and pruning is suppressed!
         fs::remove_dir_all(&external_repo).unwrap();
         let plan2 = plan_skills(&cfg, &res, &state, &env).unwrap().unwrap();
-        assert!(plan2.discovery.source_incomplete);
+        assert!(plan2.sources[ROOT_SCOPE].source_incomplete);
         assert!(plan2.targets[0].prune_suppressed);
         let report2 = apply_skills(&plan2, &mut state, false).unwrap();
         assert_eq!(report2.pruned, 0);
@@ -1385,7 +1270,7 @@ follow_source_links = true
 
     #[cfg(unix)]
     #[test]
-    fn local_conflict_is_protected_until_force_and_detach_respects_shared_dirs() {
+    fn local_conflict_is_protected_until_force_and_detach_keeps_local_entries() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
         let src = home.join(".agents").join("skills");
@@ -1421,10 +1306,20 @@ source = "~/.agents/skills"
 
         // Detaching claude removes only our link, leaving local files intact.
         fs::create_dir_all(claude_dir.join("my-local")).unwrap();
-        let detached = detach_skills_target("claude", &cfg, &res, &mut state, &env).unwrap();
-        assert!(!detached.shared_noop);
-        assert_eq!(detached.removed, vec!["alpha"]);
-        assert_eq!(detached.kept, vec!["my-local"]);
+        let cfg_off = Config::parse(
+            "[skills]\nsource = \"~/.agents/skills\"\n[harnesses]\nclaude = { skills = false }\n",
+        )
+        .unwrap();
+        let res_off = resolve_targets(&cfg_off, &env).unwrap();
+        let plan_off = plan_skills(&cfg_off, &res_off, &state, &env)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            apply_skills(&plan_off, &mut state, false).unwrap().pruned,
+            1
+        );
+        assert!(fs::symlink_metadata(claude_dir.join("alpha")).is_err());
+        assert!(claude_dir.join("my-local").is_dir());
     }
 
     #[test]
@@ -1511,5 +1406,81 @@ antigravity = true
         assert!(!agy_dir.join("alpha").exists());
         assert!(agy_dir.join("local-only").is_dir());
         assert!(!state.skills.contains_key("antigravity"));
+    }
+
+    #[cfg(unix)]
+    fn sync(raw: &str, state: &mut State, env: &Env, force: bool) -> SkillsApplyReport {
+        let cfg = Config::parse(raw).unwrap();
+        let res = resolve_targets(&cfg, env).unwrap();
+        let plan = plan_skills(&cfg, &res, state, env).unwrap().unwrap();
+        apply_skills(&plan, state, force).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn force_never_replaces_skills_when_the_harness_reads_the_source_directly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let env = Env::isolated(home);
+        let claude_dir = home.join(".claude/skills");
+        write_skill(&claude_dir, "alpha", "alpha");
+        write_skill(&claude_dir, "group/beta", "beta");
+        // The same directory under another name.
+        std::os::unix::fs::symlink(&claude_dir, home.join("skills")).unwrap();
+        for source in ["~/.claude/skills", "~/skills"] {
+            let report = sync(
+                &format!(
+                    "[skills]\nsource = \"{source}\"\n[harnesses]\nclaude = {{ skills = true }}\n"
+                ),
+                &mut State::default(),
+                &env,
+                true,
+            );
+            assert_eq!(report, SkillsApplyReport::default(), "{source}");
+            assert!(claude_dir.join("alpha/SKILL.md").is_file());
+            assert!(!claude_dir.join("alpha").is_symlink());
+            assert!(!claude_dir.join("group__beta").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_follows_recorded_links_and_spares_repointed_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let env = Env::isolated(home);
+        let mut state = State::default();
+        write_skill(&home.join("skills"), "alpha", "alpha");
+        write_skill(&home.join("skills"), "beta", "beta");
+        write_skill(home, "mine", "beta");
+        let config = |dir: &str| {
+            format!(
+                "[skills]\nsource = \"~/skills\"\n[harnesses]\nwork = {{ agent = \"claude\", config_dir = \"~/{dir}\" }}\n"
+            )
+        };
+
+        // Moving the profile removes the links from the directory it leaves.
+        assert_eq!(sync(&config(".old"), &mut state, &env, false).linked, 2);
+        let moved = sync(&config(".new"), &mut state, &env, false);
+        assert_eq!((moved.linked, moved.pruned), (2, 2));
+        assert!(fs::symlink_metadata(home.join(".old/skills/alpha")).is_err());
+        assert!(home.join(".new/skills/alpha").is_symlink());
+        assert_eq!(state.skills["work"].len(), 2);
+
+        // Dropping `[skills]` altogether cleans up too, except for a link the user
+        // has since pointed at their own directory.
+        let beta = home.join(".new/skills/beta");
+        fs::remove_file(&beta).unwrap();
+        std::os::unix::fs::symlink(home.join("mine"), &beta).unwrap();
+        let dropped = sync(
+            "[harnesses]\nwork = { agent = \"claude\", config_dir = \"~/.new\" }\n",
+            &mut state,
+            &env,
+            false,
+        );
+        assert_eq!(dropped.pruned, 1);
+        assert!(fs::symlink_metadata(home.join(".new/skills/alpha")).is_err());
+        assert_eq!(fs::read_link(&beta).unwrap(), home.join("mine"));
+        assert!(state.skills.is_empty());
     }
 }

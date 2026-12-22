@@ -327,7 +327,7 @@ fn resolve_plain_target(
     );
 
     let (skills_enabled, skills_auto_scanned) =
-        compute_skills_enabled(hcfg.skills, skills_source, &scan_paths);
+        compute_skills_enabled(hcfg.skills, skills_source, &skills_dir, &scan_paths);
 
     let instructions_file = spec.instructions_file.map(|raw| {
         let default_instr = expand_home(raw, &env.home);
@@ -380,7 +380,7 @@ fn resolve_profile_target(
     );
 
     let (skills_enabled, skills_auto_scanned) =
-        compute_skills_enabled(hcfg.skills, skills_source, &scan_paths);
+        compute_skills_enabled(hcfg.skills, skills_source, &skills_dir, &scan_paths);
 
     let instructions_file = spec.instructions_file.map(|raw| {
         let default_instr = expand_home(raw, &env.home);
@@ -409,6 +409,9 @@ fn resolve_profile_target(
 
 /// Determines whether skill linking is enabled for a harness.
 ///
+/// - The harness's own skills directory is `skills_source` -> disabled, even when
+///   set explicitly: it already sees every skill, and linking would replace the
+///   skills with links to themselves.
 /// - Explicit `Some(true)` -> enabled.
 /// - Explicit `Some(false)` -> disabled.
 /// - Automatic `None` -> disabled when the harness already scans `skills_source`
@@ -417,8 +420,12 @@ fn resolve_profile_target(
 fn compute_skills_enabled(
     explicit: Option<bool>,
     skills_source: Option<&Path>,
+    skills_dir: &Path,
     scan_paths: &[PathBuf],
 ) -> (bool, bool) {
+    if explicit == Some(true) && skills_source.is_some_and(|src| same_path(src, skills_dir)) {
+        return (false, true);
+    }
     match explicit {
         Some(flag) => (flag, false),
         None => {

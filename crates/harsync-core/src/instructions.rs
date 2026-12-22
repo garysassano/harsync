@@ -72,7 +72,7 @@ pub enum InstructionAction {
         /// Destination path occupied by a directory.
         target_path: PathBuf,
     },
-    /// Target was removed from `instructions.targets`: unlink and restore its
+    /// Target no longer takes instructions, or its file moved: unlink and restore its
     /// pre-attach origin state (saving any hand edits to `drift/` first).
     Restore {
         /// Target name.
@@ -207,6 +207,8 @@ pub fn plan_instructions(
 
     let mut actions = Vec::new();
     let mut active_names = BTreeSet::new();
+    let mut active_paths: Vec<PathBuf> = Vec::new();
+    let mut restores: Vec<(String, PathBuf)> = Vec::new();
     let mut target_sources = BTreeMap::new();
 
     for resolved in resolution.targets.values() {
@@ -241,9 +243,20 @@ pub fn plan_instructions(
         };
 
         active_names.insert(resolved.name.clone());
+        active_paths.push(target_path.clone());
         target_sources.insert(resolved.name.clone(), source_file.clone());
 
-        let is_owned = state.instructions.contains_key(&resolved.name);
+        let record = state.instructions.get(&resolved.name);
+        let is_owned =
+            record.is_some_and(|r| same_location(Path::new(&r.target_path), target_path));
+        if let Some(old) = record
+            && !is_owned
+            && resolved.is_profile
+        {
+            // Only a config edit moves a profile, so clean up where it used to be.
+            // A plain harness also moves while an environment variable redirects it.
+            restores.push((resolved.name.clone(), PathBuf::from(&old.target_path)));
+        }
         let has_origin = has_origin_record(backups_root, target_path);
 
         let action = match fs::symlink_metadata(target_path) {
@@ -280,6 +293,14 @@ pub fn plan_instructions(
                             was_symlink: true,
                         }
                     }
+                } else if same_path(target_path, &source_file) {
+                    // The harness file is the source itself. Replacing it would
+                    // leave a link pointing at itself and lose the content.
+                    InstructionAction::Unchanged {
+                        target: resolved.name.clone(),
+                        target_path: target_path.clone(),
+                        adopt: false,
+                    }
                 } else if is_owned || has_origin {
                     InstructionAction::DriftBackupAndLink {
                         target: resolved.name.clone(),
@@ -302,12 +323,25 @@ pub fn plan_instructions(
     // Any previously owned target removed from config gets cleanly restored.
     for (owned_target, rec) in &state.instructions {
         if !active_names.contains(owned_target) {
-            actions.push(InstructionAction::Restore {
-                target: owned_target.clone(),
-                target_path: PathBuf::from(&rec.target_path),
-            });
+            restores.push((owned_target.clone(), PathBuf::from(&rec.target_path)));
         }
     }
+    // A harness file that now serves as a source is the user's to manage.
+    active_paths.push(root_source_file.clone());
+    active_paths.extend(validated_scope_sources.values().cloned());
+    // Restores run first: applying one clears the target's record, which a link
+    // at the target's new path then writes again. A file that another target
+    // still links stays.
+    actions.splice(
+        0..0,
+        restores
+            .into_iter()
+            .filter(|(_, path)| !active_paths.iter().any(|used| same_location(used, path)))
+            .map(|(target, target_path)| InstructionAction::Restore {
+                target,
+                target_path,
+            }),
+    );
 
     Ok(Some(InstructionsPlan {
         source_file: root_source_file,
@@ -645,6 +679,17 @@ fn prune_drift_backups(drift_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Compares where two paths sit, without following a final symlink: every managed
+/// instruction file is a link to the same source, so [`same_path`] would treat
+/// them all as one.
+fn same_location(a: &Path, b: &Path) -> bool {
+    a.file_name() == b.file_name()
+        && match (a.parent(), b.parent()) {
+            (Some(a), Some(b)) => same_path(a, b),
+            _ => false,
+        }
+}
+
 fn symlink_points_to(link_path: &Path, expected_source: &Path) -> bool {
     let Ok(raw) = fs::read_link(link_path) else {
         return false;
@@ -825,5 +870,72 @@ instructions = false
         let rep = apply_instructions(&plan, &mut state, &backups).unwrap();
         assert_eq!(rep.disabled, 1);
         assert_eq!(rep.skipped, 1);
+    }
+
+    #[test]
+    fn a_harness_file_used_as_the_source_is_never_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let backups = home.join("backups");
+        let claude_md = home.join(".claude/CLAUDE.md");
+        fs::create_dir_all(claude_md.parent().unwrap()).unwrap();
+        fs::write(&claude_md, "# Mine\n").unwrap();
+        let env = Env::isolated(home);
+        let mut state = State::default();
+
+        // Directly, and through a link that leads back to the harness file.
+        let alias = home.join("AGENTS.md");
+        std::os::unix::fs::symlink(&claude_md, &alias).unwrap();
+        for source in ["~/.claude/CLAUDE.md", "~/AGENTS.md"] {
+            let cfg = Config::parse(&format!(
+                "[instructions]\nsource = \"{source}\"\n[harnesses]\nclaude = true\ncodex = true\n"
+            ))
+            .unwrap();
+            let res = resolve_targets(&cfg, &env).unwrap();
+            let plan = plan_instructions(&cfg, &res, &state, &backups, &env)
+                .unwrap()
+                .unwrap();
+            apply_instructions(&plan, &mut state, &backups).unwrap();
+            assert!(!claude_md.is_symlink(), "{source}");
+            assert_eq!(fs::read_to_string(&claude_md).unwrap(), "# Mine\n");
+            assert_eq!(
+                fs::read_to_string(home.join(".codex/AGENTS.md")).unwrap(),
+                "# Mine\n"
+            );
+            assert!(!state.instructions.contains_key("claude"));
+        }
+    }
+
+    #[test]
+    fn moving_a_profile_restores_the_file_it_leaves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let backups = home.join("backups");
+        fs::write(home.join("AGENTS.md"), "# Global\n").unwrap();
+        fs::create_dir_all(home.join(".old")).unwrap();
+        fs::write(home.join(".old/CLAUDE.md"), "# Before\n").unwrap();
+        let env = Env::isolated(home);
+        let mut state = State::default();
+        for dir in [".old", ".new"] {
+            let cfg = Config::parse(&format!(
+                "[instructions]\nsource = \"~/AGENTS.md\"\n[harnesses]\nwork = {{ agent = \"claude\", config_dir = \"~/{dir}\" }}\n"
+            ))
+            .unwrap();
+            let res = resolve_targets(&cfg, &env).unwrap();
+            let plan = plan_instructions(&cfg, &res, &state, &backups, &env)
+                .unwrap()
+                .unwrap();
+            apply_instructions(&plan, &mut state, &backups).unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(home.join(".old/CLAUDE.md")).unwrap(),
+            "# Before\n"
+        );
+        assert!(home.join(".new/CLAUDE.md").is_symlink());
+        assert!(
+            state.instructions["work"]
+                .target_path
+                .ends_with(".new/CLAUDE.md")
+        );
     }
 }
