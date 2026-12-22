@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
-use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value as TomlValue};
+use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TableLike, Value as TomlValue};
 
 use crate::harnesses::McpFormat;
 use crate::mcp::{NativeDoc, NativeEdits, NativeEntry};
@@ -84,7 +84,7 @@ pub fn edit(
     edits: &NativeEdits,
 ) -> anyhow::Result<String> {
     // Validate up front before mutating.
-    let _ = parse(agent, key_path, raw)?;
+    parse(agent, key_path, raw)?;
 
     let use_crlf = raw.contains("\r\n");
     let normalized_in = if use_crlf {
@@ -115,20 +115,13 @@ pub fn edit(
             for (name, change) in &edits.entries {
                 match change {
                     Some(entry) => {
-                        let new_table = entry_to_toml_table(entry)?;
-                        if let Some(existing) = section_table.get_mut(name) {
-                            // Keep existing leading decor (comments above the table header).
-                            let prev_prefix = existing
-                                .as_table()
-                                .and_then(|t| t.decor().prefix().and_then(|r| r.as_str()))
-                                .map(str::to_string);
-                            let mut replaced = new_table;
-                            if let Some(prefix) = prev_prefix {
-                                replaced.decor_mut().set_prefix(prefix);
-                            }
-                            *existing = Item::Table(replaced);
+                        if let Some(existing) = section_table
+                            .get_mut(name)
+                            .and_then(Item::as_table_like_mut)
+                        {
+                            update_table(existing, entry.iter())?;
                         } else {
-                            section_table.insert(name, Item::Table(new_table));
+                            section_table.insert(name, Item::Table(entry_to_toml_table(entry)?));
                         }
                     }
                     None => {
@@ -153,7 +146,43 @@ pub fn edit(
     Ok(out)
 }
 
-fn table_like_to_entry(table: &dyn toml_edit::TableLike) -> anyhow::Result<NativeEntry> {
+/// Makes `table` hold exactly `wanted`, touching only what differs, so that
+/// comments, layout and TOML-only types such as dates survive.
+fn update_table<'a>(
+    table: &mut dyn TableLike,
+    wanted: impl Iterator<Item = (&'a String, &'a Value)>,
+) -> anyhow::Result<()> {
+    let wanted: BTreeMap<&String, &Value> = wanted.collect();
+    let gone: Vec<String> = table
+        .iter()
+        .map(|(key, _)| key.to_string())
+        .filter(|key| !wanted.contains_key(key))
+        .collect();
+    for key in gone {
+        table.remove(&key);
+    }
+    for (key, value) in wanted {
+        let Some(item) = table.get_mut(key) else {
+            table.insert(key, Item::Value(json_to_toml_value(value)?));
+            continue;
+        };
+        if &item_to_json(item)? == value {
+            continue;
+        }
+        if let (Some(nested), Value::Object(map)) = (item.as_table_like_mut(), value) {
+            update_table(nested, map.iter())?;
+            continue;
+        }
+        let mut new = json_to_toml_value(value)?;
+        if let Some(old) = item.as_value() {
+            *new.decor_mut() = old.decor().clone();
+        }
+        *item = Item::Value(new);
+    }
+    Ok(())
+}
+
+fn table_like_to_entry(table: &dyn TableLike) -> anyhow::Result<NativeEntry> {
     let mut entry = NativeEntry::new();
     for (k, item) in table.iter() {
         entry.insert(k.to_string(), item_to_json(item)?);
@@ -312,5 +341,42 @@ mod tests {
 
         let inline = "mcp_servers = { bad = { command = \"x\" } }\n";
         assert!(parse("codex", &["mcp_servers"], inline).is_err());
+    }
+
+    #[test]
+    fn updating_an_entry_keeps_comments_nested_tables_and_dates() {
+        let raw = r#"# docs server
+[mcp_servers.docs] # main
+command = "npx" # launcher
+args = [
+  "pkg@1.0.0", # pinned
+]
+since = 2026-01-02
+gone = true
+
+# environment
+[mcp_servers.docs.env]
+KEY = "a" # key
+
+[other]
+x = 1
+"#;
+        let entry = json!({
+            "command": "uvx",
+            "args": ["pkg@1.0.0"],
+            "since": "2026-01-02",
+            "env": { "KEY": "b", "NEW": "c" },
+        });
+        let mut edits = NativeEdits::default();
+        edits.entries.insert(
+            "docs".into(),
+            Some(entry.as_object().unwrap().clone().into_iter().collect()),
+        );
+        let out = edit("codex", &["mcp_servers"], raw, &edits).unwrap();
+        let expected = raw
+            .replace("\"npx\"", "\"uvx\"")
+            .replace("gone = true\n", "")
+            .replace("KEY = \"a\" # key\n", "KEY = \"b\" # key\nNEW = \"c\"\n");
+        assert_eq!(out, expected);
     }
 }
