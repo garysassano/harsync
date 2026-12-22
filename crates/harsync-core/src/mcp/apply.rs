@@ -3,13 +3,11 @@
 //! journal recovery.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::Path;
 
-use anyhow::Context;
 use serde::Serialize;
 
+use crate::files::{Access, atomic_write};
 use crate::mcp::backups::{read_backup, write_backup};
 use crate::mcp::plan::{McpChangeKind, McpPlan, read_regular_or_empty, section_digest};
 use crate::mcp::{NativeEdits, edit_native, parse_native};
@@ -161,7 +159,7 @@ pub fn apply_mcp(
         };
         store.write_pending(lock, &journal)?;
 
-        if let Err(err) = atomic_write_preserving_mode(&file_plan.path, after_raw.as_bytes()) {
+        if let Err(err) = atomic_write(&file_plan.path, after_raw.as_bytes(), Access::Preserve) {
             let _ = store.clear_pending(lock);
             return Err(err);
         }
@@ -259,7 +257,7 @@ pub fn restore_mcp_backup(
     };
     store.write_pending(lock, &journal)?;
 
-    if let Err(err) = atomic_write_preserving_mode(path, reverted_raw.as_bytes()) {
+    if let Err(err) = atomic_write(path, reverted_raw.as_bytes(), Access::Preserve) {
         let _ = store.clear_pending(lock);
         return Err(err);
     }
@@ -271,83 +269,10 @@ pub fn restore_mcp_backup(
     Ok(new_backup_id)
 }
 
-fn atomic_write_preserving_mode(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    let existing_perm = match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if !meta.file_type().is_file() {
-                return Err(anyhow::Error::new(Coded::new(
-                    Code::Conflict,
-                    format!("refusing to overwrite non-regular file {}", path.display()),
-                )));
-            }
-            Some(meta.permissions())
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err).with_context(|| format!("inspecting {}", path.display())),
-    };
-
-    let parent = path
-        .parent()
-        .with_context(|| format!("path {} has no parent directory", path.display()))?;
-    fs::create_dir_all(parent)
-        .with_context(|| format!("creating parent directory {}", parent.display()))?;
-
-    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("mcp");
-    let pid = std::process::id();
-    let mut tmp_path = None;
-    let mut tmp_file = None;
-    for attempt in 0..64u32 {
-        let candidate = parent.join(format!(".{base}.harsync-tmp-{pid}-{attempt}"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&candidate) {
-            Ok(file) => {
-                tmp_path = Some(candidate);
-                tmp_file = Some(file);
-                break;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("creating temp file {}", candidate.display()));
-            }
-        }
-    }
-
-    let tmp_path = tmp_path.context("could not allocate temporary MCP file")?;
-    let mut file = tmp_file.expect("file opened");
-
-    let write_res = (|| -> anyhow::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        drop(file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    drop(file);
-
-    if let Some(perm) = existing_perm {
-        let _ = fs::set_permissions(&tmp_path, perm);
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| format!("renaming temp file to {}", path.display()));
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::Config;
     use crate::mcp::plan::{ResolutionSpec, plan_mcp};

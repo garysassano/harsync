@@ -15,8 +15,8 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{BundleConfig, BundleMcpOverride, Config, McpServerConfig, ROOT_SCOPE};
+use crate::files::{Access, atomic_write};
 use crate::paths::lexical_clean;
-use crate::state::atomic_write_private;
 use crate::{Code, Coded};
 
 /// Current `harsync.lock` schema version.
@@ -134,16 +134,11 @@ impl Lockfile {
                 }
             }
         }
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-        }
         let header =
             "# Managed by harsync bundle update. Track this file alongside config.toml.\n\n";
         let body = toml::to_string_pretty(self).context("serializing harsync.lock")?;
         let rendered = format!("{header}{body}");
-        atomic_write_private(path, rendered.as_bytes())
+        atomic_write(path, rendered.as_bytes(), Access::Shared)
     }
 }
 

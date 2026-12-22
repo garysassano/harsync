@@ -11,9 +11,10 @@ use anyhow::Context;
 use serde::Serialize;
 
 use crate::config::Config;
+use crate::files::{Access, atomic_write};
 use crate::paths::{Env, expand_home, lexical_clean, same_path, sha256_hex};
 use crate::resolve::Resolution;
-use crate::state::{InstructionRecord, State, atomic_write_private};
+use crate::state::{InstructionRecord, State};
 use crate::{Code, Coded};
 
 /// Maximum number of drift backups retained per instruction destination path.
@@ -450,9 +451,11 @@ fn restore_target(
     if let Some(origin) = origin {
         match origin {
             OriginRecord::Created => {}
-            OriginRecord::RestoreFile(bytes) => {
-                ensure_parent_dir(target_path)?;
-                atomic_write_private(target_path, &bytes)?;
+            OriginRecord::RestoreFile { bytes, permissions } => {
+                atomic_write(target_path, &bytes, Access::Preserve)?;
+                fs::set_permissions(target_path, permissions).with_context(|| {
+                    format!("restoring permissions of {}", target_path.display())
+                })?;
             }
             OriginRecord::RestoreLink(dest) => {
                 ensure_parent_dir(target_path)?;
@@ -468,7 +471,10 @@ fn restore_target(
 
 enum OriginRecord {
     Created,
-    RestoreFile(Vec<u8>),
+    RestoreFile {
+        bytes: Vec<u8>,
+        permissions: fs::Permissions,
+    },
     RestoreLink(PathBuf),
 }
 
@@ -495,7 +501,7 @@ fn verify_or_init_bucket(backups_root: &Path, target_path: &Path) -> anyhow::Res
             )));
         }
     } else {
-        atomic_write_private(&sentinel, clean_str.as_bytes())?;
+        atomic_write(&sentinel, clean_str.as_bytes(), Access::Private)?;
     }
     Ok(dir)
 }
@@ -533,8 +539,11 @@ fn read_origin_record(
         return Ok(Some(OriginRecord::RestoreLink(PathBuf::from(dest.trim()))));
     }
     if dir.join("restore").exists() {
-        let bytes = fs::read(dir.join("restore"))?;
-        return Ok(Some(OriginRecord::RestoreFile(bytes)));
+        let path = dir.join("restore");
+        return Ok(Some(OriginRecord::RestoreFile {
+            bytes: fs::read(&path)?,
+            permissions: fs::metadata(&path)?.permissions(),
+        }));
     }
     Ok(None)
 }
@@ -564,7 +573,7 @@ fn prune_empty_bucket(backups_root: &Path, target_path: &Path) {
 fn record_origin_created(backups_root: &Path, target_path: &Path) -> anyhow::Result<()> {
     let dir = verify_or_init_bucket(backups_root, target_path)?;
     clear_origin_record(backups_root, target_path)?;
-    atomic_write_private(&dir.join("created"), b"")
+    atomic_write(&dir.join("created"), b"", Access::Private)
 }
 
 fn record_origin_existing(
@@ -577,11 +586,22 @@ fn record_origin_existing(
     if was_symlink {
         let dest = fs::read_link(target_path)
             .with_context(|| format!("reading symlink {}", target_path.display()))?;
-        atomic_write_private(&dir.join("restore-link"), dest.to_string_lossy().as_bytes())
+        atomic_write(
+            &dir.join("restore-link"),
+            dest.to_string_lossy().as_bytes(),
+            Access::Private,
+        )
     } else {
         let bytes =
             fs::read(target_path).with_context(|| format!("reading {}", target_path.display()))?;
-        atomic_write_private(&dir.join("restore"), &bytes)
+        let backup = dir.join("restore");
+        atomic_write(&backup, &bytes, Access::Private)?;
+        // The backup carries the original's mode for the restore; it sits in the
+        // owner-only state directory, so this exposes nothing.
+        #[cfg(unix)]
+        fs::set_permissions(&backup, fs::metadata(target_path)?.permissions())
+            .with_context(|| format!("setting permissions on {}", backup.display()))?;
+        Ok(())
     }
 }
 
@@ -606,7 +626,7 @@ fn record_drift_backup(
         fs::read(target_path).with_context(|| format!("reading {}", target_path.display()))?
     };
 
-    atomic_write_private(&dest_file, &payload)?;
+    atomic_write(&dest_file, &payload, Access::Private)?;
     prune_drift_backups(&drift_dir)?;
     Ok(())
 }

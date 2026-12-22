@@ -12,9 +12,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
+use crate::files::{Access, atomic_write};
 use crate::mcp::NativeEntry;
 use crate::paths::sha256_hex;
-use crate::state::{McpOwnershipRecord, atomic_write_private};
+use crate::state::McpOwnershipRecord;
 use crate::{Code, Coded};
 
 /// Maximum number of entry-level backups retained per native MCP file.
@@ -119,7 +120,7 @@ pub fn write_backup(
     let file_path = dir.join(format!("{id}.json"));
     let mut bytes = serde_json::to_vec_pretty(&record)?;
     bytes.push(b'\n');
-    atomic_write_private(&file_path, &bytes)?;
+    atomic_write(&file_path, &bytes, Access::Private)?;
 
     prune_backups_for_suffix(&dir, &suffix)?;
     Ok(id)

@@ -4,12 +4,12 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
+use crate::files::{Access, atomic_write, create_dirs};
 use crate::paths::sha256_hex;
 use crate::{Code, Coded};
 
@@ -312,7 +312,7 @@ impl StateStore {
         journal: &PendingJournal,
     ) -> anyhow::Result<()> {
         let bytes = serialize_pretty_json(journal)?;
-        atomic_write_private(&self.pending_path(), &bytes)
+        atomic_write(&self.pending_path(), &bytes, Access::Private)
     }
 
     /// Clears `pending.json` after a write completes or aborts before mutating the target.
@@ -345,7 +345,7 @@ impl StateStore {
     /// Atomically writes `cache.json` under an active [`OperationLock`].
     pub fn save_cache(&self, _lock: &OperationLock, cache: &Cache) -> anyhow::Result<()> {
         let bytes = serialize_pretty_json(cache)?;
-        atomic_write_private(&self.cache_path(), &bytes)
+        atomic_write(&self.cache_path(), &bytes, Access::Private)
     }
 
     fn read_state_file(&self) -> anyhow::Result<State> {
@@ -406,7 +406,7 @@ impl StateStore {
 
     fn save_state_inner(&self, state: &State) -> anyhow::Result<()> {
         let bytes = serialize_pretty_json(state)?;
-        atomic_write_private(&self.state_path(), &bytes)
+        atomic_write(&self.state_path(), &bytes, Access::Private)
     }
 }
 
@@ -424,82 +424,15 @@ fn serialize_pretty_json<T: Serialize>(value: &T) -> anyhow::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Creates the state directory, which harsync owns, and keeps it owner-only.
 fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    create_dirs(dir, true)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
             .with_context(|| format!("setting permissions on {}", dir.display()))?;
     }
-    Ok(())
-}
-
-/// Atomically writes `bytes` to `path` with mode `0600` (on Unix), refusing to
-/// overwrite a symlink or directory.
-pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && !meta.file_type().is_file()
-    {
-        return Err(anyhow::Error::new(Coded::new(
-            Code::Conflict,
-            format!("refusing to overwrite non-regular file {}", path.display()),
-        )));
-    }
-
-    let parent = path
-        .parent()
-        .with_context(|| format!("path {} has no parent directory", path.display()))?;
-    ensure_private_dir(parent)?;
-
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
-    let pid = std::process::id();
-    let mut tmp_path = None;
-    let mut tmp_file = None;
-    for attempt in 0..64u32 {
-        let candidate = parent.join(format!(".{file_name}.tmp-{pid}-{attempt}"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&candidate) {
-            Ok(file) => {
-                tmp_path = Some(candidate);
-                tmp_file = Some(file);
-                break;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("creating temp file {}", candidate.display()));
-            }
-        }
-    }
-
-    let tmp_path = tmp_path.context("could not allocate temporary file")?;
-    let mut file = tmp_file.expect("file opened");
-
-    let write_res = (|| -> anyhow::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        drop(file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| format!("writing temp file {}", tmp_path.display()));
-    }
-    drop(file);
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| format!("renaming temp file to {}", path.display()));
-    }
-
     Ok(())
 }
 
