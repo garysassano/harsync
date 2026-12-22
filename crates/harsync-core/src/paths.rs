@@ -83,6 +83,18 @@ impl Env {
         path.is_absolute().then_some(path)
     }
 
+    /// Expands a path of the harness registry, which starts with `~/` or, for
+    /// harnesses that follow the XDG rules, with `$XDG_CONFIG_HOME/`.
+    pub fn native_path(&self, raw: &str) -> PathBuf {
+        match raw.strip_prefix("$XDG_CONFIG_HOME/") {
+            Some(rest) => self
+                .absolute_dir("XDG_CONFIG_HOME")
+                .unwrap_or_else(|| self.home.join(".config"))
+                .join(rest),
+            None => expand_home(raw, &self.home),
+        }
+    }
+
     /// Returns whether an environment boolean flag is truthy (`true`, `yes`, `on`, `1`, `y`).
     pub fn is_truthy(&self, key: &str) -> bool {
         self.get(key).is_some_and(env_truthy)
