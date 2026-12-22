@@ -116,7 +116,7 @@ pub enum McpCommand {
         #[arg(long)]
         live: bool,
         /// Accept changed or added tool definitions as the new pin baseline (requires --live).
-        #[arg(long)]
+        #[arg(long, requires = "live")]
         accept_tools: bool,
         /// Per-server live probe timeout in seconds (overrides `[settings].live_timeout_secs`, default 20).
         #[arg(long, value_name = "SECS")]
