@@ -26,7 +26,11 @@ fn config_check_validates_config_and_reports_structured_errors() {
     let ok_path = dir.join("ok.toml");
     std::fs::write(
         &ok_path,
-        r#"#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.3.0/schema/config.schema.json
+        concat!(
+            "#:schema https://raw.githubusercontent.com/garysassano/harsync/v",
+            env!("CARGO_PKG_VERSION"),
+            "/schema/config.schema.json\n",
+            r#"
 
 [skills]
 source = "~/.agents/skills"
@@ -34,7 +38,8 @@ source = "~/.agents/skills"
 [harnesses.claude]
 [harnesses.antigravity]
 [harnesses.kiro]
-"#,
+"#
+        ),
     )
     .unwrap();
 

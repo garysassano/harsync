@@ -13,7 +13,7 @@ harsync init --write
 Add the `#:schema` directive on line 1 for editor autocompletion and `taplo check`:
 
 ```toml
-#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.3.0/schema/config.schema.json
+#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.4.0/schema/config.schema.json
 ```
 
 Validate the file (together with any included layers and scopes) offline at any time with `harsync config check`.
