@@ -121,6 +121,12 @@ pub fn apply(
                     i.skipped
                 ));
             }
+            if i.pointer_files > 0 {
+                summary.push_str(&format!(
+                    " ({} with a pointer file, because Windows did not permit a symlink)",
+                    i.pointer_files
+                ));
+            }
             lines.push(summary);
         }
         if let Some(m) = &report.mcp {
@@ -199,6 +205,13 @@ fn skill_line(target: &str, entry: &SkillEntryAction) -> Option<String> {
     })
 }
 
+/// Whether Windows permits a symlink shows only when harsync tries to create one.
+const POINTER_NOTE: &str = if cfg!(windows) {
+    "; a pointer file if Windows does not permit a symlink"
+} else {
+    ""
+};
+
 fn instruction_line(source: &Path, action: &InstructionAction) -> Option<String> {
     let (sign, target, path, note) = match action {
         InstructionAction::Link {
@@ -208,7 +221,16 @@ fn instruction_line(source: &Path, action: &InstructionAction) -> Option<String>
             '+',
             target,
             target_path,
-            format!("source {}", source.display()),
+            format!("source {}{POINTER_NOTE}", source.display()),
+        ),
+        InstructionAction::Repoint {
+            target,
+            target_path,
+        } => (
+            '~',
+            target,
+            target_path,
+            "pointer file is out of date".to_string(),
         ),
         InstructionAction::BackupAndLink {
             target,
@@ -218,7 +240,7 @@ fn instruction_line(source: &Path, action: &InstructionAction) -> Option<String>
             '~',
             target,
             target_path,
-            "backup existing, then link".to_string(),
+            format!("backup existing, then link{POINTER_NOTE}"),
         ),
         InstructionAction::DriftBackupAndLink {
             target,
@@ -228,7 +250,7 @@ fn instruction_line(source: &Path, action: &InstructionAction) -> Option<String>
             '~',
             target,
             target_path,
-            "drifted: backup and re-link".to_string(),
+            format!("drifted: backup and re-link{POINTER_NOTE}"),
         ),
         InstructionAction::Restore {
             target,

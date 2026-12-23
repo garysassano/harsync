@@ -103,6 +103,9 @@ pub struct InstructionRecord {
     pub source_path: String,
     /// Destination instruction file path.
     pub target_path: String,
+    /// SHA-256 of the pointer file written there, when Windows did not permit a symlink.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_sha256: Option<String>,
 }
 
 /// Ownership record for one managed MCP entry inside a native harness config file.
@@ -469,6 +472,24 @@ mod tests {
         fs::write(store.state_path(), "{ not valid json").unwrap();
         let err = store.load_readonly().unwrap_err();
         assert_eq!(crate::classify(&err).0, Code::ConfigInvalid);
+    }
+
+    #[test]
+    fn instruction_records_written_before_pointer_files_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path());
+        fs::write(
+            store.state_path(),
+            r#"{"version":1,"instructions":{"claude":{"source_path":"a","target_path":"b"}}}"#,
+        )
+        .unwrap();
+        let state = store.load_readonly().unwrap();
+        assert_eq!(state.instructions["claude"].pointer_sha256, None);
+        // A symlink's record does not mention pointer files.
+        let lock = store.try_lock().unwrap();
+        store.save_state(&lock, &state).unwrap();
+        let saved = fs::read_to_string(store.state_path()).unwrap();
+        assert!(!saved.contains("pointer_sha256"), "{saved}");
     }
 
     #[test]

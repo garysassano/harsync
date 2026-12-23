@@ -911,12 +911,9 @@ mod tests {
         make_plugin_repo(&repo);
 
         // Unrelated symlink escaping repo root must NOT fail discovery.
-        #[cfg(unix)]
-        {
-            let outside = tmp.path().join("outside-docs");
-            fs::create_dir_all(&outside).unwrap();
-            std::os::unix::fs::symlink(&outside, repo.join("docs-link")).unwrap();
-        }
+        let outside = tmp.path().join("outside-docs");
+        fs::create_dir_all(&outside).unwrap();
+        crate::links::create_dir(&outside, &repo.join("docs-link")).unwrap();
 
         let disc =
             discover_source(repo.to_str().unwrap(), None, &Env::isolated(tmp.path())).unwrap();

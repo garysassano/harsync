@@ -13,6 +13,7 @@ pub mod engine;
 pub mod files;
 pub mod harnesses;
 pub mod instructions;
+pub mod links;
 pub mod lockfile;
 pub mod mcp;
 pub mod paths;

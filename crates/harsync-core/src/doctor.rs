@@ -361,7 +361,7 @@ pub fn run_doctor(
                         area: "instructions".into(),
                         target: Some(target.clone()),
                         message: format!(
-                            "instruction link drifted at {}; run `harsync apply` to back up and re-link",
+                            "instruction file drifted at {}; run `harsync apply` to back up and re-link",
                             target_path.display()
                         ),
                     });
@@ -382,6 +382,37 @@ pub fn run_doctor(
                         target: Some(target.clone()),
                         message: "removed instruction target awaiting restore; run `harsync apply`"
                             .into(),
+                    });
+                }
+                InstructionAction::Repoint {
+                    target,
+                    target_path,
+                } => {
+                    findings.push(DoctorFinding {
+                        severity: DoctorSeverity::Info,
+                        area: "instructions".into(),
+                        target: Some(target.clone()),
+                        message: format!(
+                            "pointer file {} is out of date; run `harsync apply`",
+                            target_path.display()
+                        ),
+                    });
+                }
+                InstructionAction::Unchanged {
+                    target,
+                    target_path,
+                    pointer_file: true,
+                    ..
+                } => {
+                    findings.push(DoctorFinding {
+                        severity: DoctorSeverity::Info,
+                        area: "instructions".into(),
+                        target: Some(target.clone()),
+                        message: format!(
+                            "{} is a pointer file to {}, because Windows did not permit a symlink",
+                            target_path.display(),
+                            ip.source_for_target(target).display()
+                        ),
                     });
                 }
                 InstructionAction::Disabled { .. } | InstructionAction::Unchanged { .. } => {}

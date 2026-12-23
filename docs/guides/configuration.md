@@ -81,6 +81,14 @@ When `follow_source_links = true`, symlinks inside `[skills].source` are resolve
 
 Global instructions are symlinked to each enabled harness's native path (such as `~/.claude/CLAUDE.md` or `~/.kiro/steering/AGENTS.md`). Existing native files are backed up before linking and restored if the harness is later detached.
 
+### Windows
+
+No administrator rights or Developer Mode are needed:
+
+- Skill links are junctions, which every account may create. A junction only reaches a folder on a local drive, so a `[skills].source` on a network share or under `\\wsl$` is an error. Symlinks that already point to the right place stay as they are.
+- Global instructions are symlinks where Windows permits them. Where it does not, `harsync` writes a small pointer file that leads the harness to `[instructions].source`: an `@path` import for Claude Code, and a sentence that tells every other agent to read the file. Editing the source needs no new `harsync apply` either way.
+- A pointer file that already says the right thing stays, even if symlinks become possible later. If you edit one by hand, the next `harsync apply` backs it up before replacing it, as it does with a replaced symlink.
+
 ## MCP servers
 
 Servers live directly under `[mcp.<name>]` and default to all MCP-enabled harnesses in the same scope. Narrow targeting with `targets = [...]` or `exclude_targets = [...]`:

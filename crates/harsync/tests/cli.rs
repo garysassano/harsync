@@ -1,6 +1,9 @@
 mod common;
 
-use common::harsync_cmd;
+use common::{assert_leads_to, harsync_cmd};
+
+/// A command that exists on every machine the tests run on.
+const SHELL: &str = if cfg!(windows) { "cmd" } else { "/bin/sh" };
 
 #[test]
 fn harnesses_json_lists_all_eight_built_ins() {
@@ -213,7 +216,6 @@ fn init_generates_and_writes_starter_config_and_refuses_overwrite_without_force(
     let _ = std::fs::remove_dir_all(&base);
 }
 
-#[cfg(unix)]
 #[test]
 fn end_to_end_sync_diff_status_doctor_export_backups_and_bundles() {
     let base = std::env::temp_dir().join(format!("harsync-e2e-test-{}", std::process::id()));
@@ -253,7 +255,7 @@ fn end_to_end_sync_diff_status_doctor_export_backups_and_bundles() {
     .unwrap();
     std::fs::write(
         bundle_dir.join("mcp.json"),
-        r#"{"mcpServers":{"pack-srv":{"command":"/bin/sh","args":["-c","true"]}}}"#,
+        format!(r#"{{"mcpServers":{{"pack-srv":{{"command":"{SHELL}"}}}}}}"#),
     )
     .unwrap();
 
@@ -275,8 +277,7 @@ opencode = true
 claude-work = {{ agent = "claude", config_dir = "~/.claude-work" }}
 
 [mcp.docs]
-command = "/bin/sh"
-args = ["-c", "true"]
+command = "{SHELL}"
 pass_env = ["DOCS_API_KEY"]
 
 [bundles.demo-pack]
@@ -350,9 +351,13 @@ mcp = ["*"]
     assert!(home.join(".claude-work/skills/my-skill").is_symlink());
     // Codex natively scans ~/.agents/skills so harsync auto-skips redundant links.
     assert!(!home.join(".codex/skills/my-skill").exists());
-    assert!(home.join(".claude/CLAUDE.md").is_symlink());
-    assert!(home.join(".claude-work/CLAUDE.md").is_symlink());
-    assert!(home.join(".codex/AGENTS.md").is_symlink());
+    for file in [
+        ".claude/CLAUDE.md",
+        ".claude-work/CLAUDE.md",
+        ".codex/AGENTS.md",
+    ] {
+        assert_leads_to(&home.join(file), &home.join(".agents/AGENTS.md"));
+    }
 
     // OpenCode JSONC comment survived!
     let oc = std::fs::read_to_string(home.join(".config/opencode/opencode.jsonc")).unwrap();
@@ -431,7 +436,6 @@ mcp = ["*"]
     let _ = std::fs::remove_dir_all(&base);
 }
 
-#[cfg(unix)]
 #[test]
 fn include_layers_and_scopes_isolate_client_resources_from_personal_harnesses() {
     let base = std::env::temp_dir().join(format!("harsync-scopes-test-{}", std::process::id()));
@@ -454,7 +458,8 @@ fn include_layers_and_scopes_isolate_client_resources_from_personal_harnesses() 
     let root_cfg = cfg_dir.join("config.toml");
     std::fs::write(
         &root_cfg,
-        r#"#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.3.0/schema/config.schema.json
+        format!(
+            r#"#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.3.0/schema/config.schema.json
 
 [include]
 layers = ["local.toml"]
@@ -471,9 +476,9 @@ claude = true
 kiro = true
 
 [mcp.personal-srv]
-command = "/bin/sh"
-args = ["-c", "true"]
-"#,
+command = "{SHELL}"
+"#
+        ),
     )
     .unwrap();
 
@@ -490,17 +495,18 @@ kiro = false
     // Per-tree client scope adds claude-acme, its own instructions, and an untargeted client MCP.
     std::fs::write(
         acme_dir.join("harsync.toml"),
-        r#"
+        format!(
+            r#"
 [harnesses]
-claude-acme = { agent = "claude", config_dir = "~/.claude-acme" }
+claude-acme = {{ agent = "claude", config_dir = "~/.claude-acme" }}
 
 [instructions]
 source = "~/git-acme/AGENTS.md"
 
 [mcp.acme-srv]
-command = "/bin/sh"
-args = ["-c", "true"]
-"#,
+command = "{SHELL}"
+"#
+        ),
     )
     .unwrap();
 
@@ -523,9 +529,9 @@ args = ["-c", "true"]
 
     // Personal claude got personal skill, personal AGENTS.md, and ONLY personal-srv.
     assert!(home.join(".claude/skills/personal-skill").is_symlink());
-    assert_eq!(
-        std::fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap(),
-        "# Personal\n"
+    assert_leads_to(
+        &home.join(".claude/CLAUDE.md"),
+        &home.join(".agents/AGENTS.md"),
     );
     let claude_mcp = std::fs::read_to_string(home.join(".claude.json")).unwrap();
     assert!(claude_mcp.contains("personal-srv"));
@@ -533,9 +539,9 @@ args = ["-c", "true"]
 
     // Client claude-acme did NOT receive personal skill or personal-srv, and GOT acme AGENTS.md + acme-srv!
     assert!(!home.join(".claude-acme/skills/personal-skill").exists());
-    assert_eq!(
-        std::fs::read_to_string(home.join(".claude-acme/CLAUDE.md")).unwrap(),
-        "# Acme Client\n"
+    assert_leads_to(
+        &home.join(".claude-acme/CLAUDE.md"),
+        &acme_dir.join("AGENTS.md"),
     );
     let acme_mcp = std::fs::read_to_string(home.join(".claude-acme/.claude.json")).unwrap();
     assert!(acme_mcp.contains("acme-srv"));
@@ -640,7 +646,6 @@ fn dry_run_reports_the_same_mcp_conflict_as_a_real_run() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn output_to_a_closed_pipe_is_not_an_error() {
     let (reader, writer) = std::io::pipe().unwrap();

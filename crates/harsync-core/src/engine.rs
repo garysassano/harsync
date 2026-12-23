@@ -339,11 +339,14 @@ fn project_dry_run_report(plan: &SyncPlan, force: bool) -> SyncApplyReport {
         let mut r = InstructionsApplyReport::default();
         for action in &ip.actions {
             match action {
-                InstructionAction::Link { .. } => r.linked += 1,
+                InstructionAction::Link { .. } | InstructionAction::Repoint { .. } => r.linked += 1,
                 InstructionAction::BackupAndLink { .. }
                 | InstructionAction::DriftBackupAndLink { .. } => r.replaced_with_backup += 1,
                 InstructionAction::Restore { .. } => r.restored += 1,
-                InstructionAction::Unchanged { .. } => r.unchanged += 1,
+                InstructionAction::Unchanged { pointer_file, .. } => {
+                    r.unchanged += 1;
+                    r.pointer_files += usize::from(*pointer_file);
+                }
                 InstructionAction::Disabled { .. } => r.disabled += 1,
                 InstructionAction::SkipDirectory { .. } => r.skipped += 1,
             }
@@ -393,7 +396,7 @@ pub struct HarnessStatusRow {
     pub is_profile: bool,
     /// Concise skills status (e.g. `auto-scanned`, `5 synced`, `3 synced (+2 pending)`).
     pub skills: String,
-    /// Concise instructions status (e.g. `synced`, `pending`, `drifted`, `disabled`).
+    /// Concise instructions status (e.g. `synced`, `synced (pointer file)`, `pending`, `drifted`, `disabled`).
     pub instructions: String,
     /// Concise MCP status (e.g. `2 synced`, `1 synced (+1 pending)`, `1 conflict`).
     pub mcp: String,
@@ -518,10 +521,20 @@ pub fn build_status(
                 InstructionAction::Disabled { target } => {
                     instr_by_target.insert(target.clone(), "disabled".into());
                 }
-                InstructionAction::Unchanged { target, .. } => {
-                    instr_by_target.insert(target.clone(), "synced".into());
+                InstructionAction::Unchanged {
+                    target,
+                    pointer_file,
+                    ..
+                } => {
+                    let label = if *pointer_file {
+                        "synced (pointer file)"
+                    } else {
+                        "synced"
+                    };
+                    instr_by_target.insert(target.clone(), label.into());
                 }
                 InstructionAction::Link { target, .. }
+                | InstructionAction::Repoint { target, .. }
                 | InstructionAction::BackupAndLink { target, .. } => {
                     instr_by_target.insert(target.clone(), "pending".into());
                 }

@@ -1,5 +1,7 @@
 //! Helpers shared by the CLI integration tests.
 
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Host environment variables that can redirect harness, git or XDG paths away
@@ -48,4 +50,27 @@ pub fn harsync_cmd() -> Command {
         cmd.env_remove(var);
     }
     cmd
+}
+
+/// Asserts that the instructions file at `path` leads to `source`: through a symlink or,
+/// where Windows does not permit one, through a pointer file.
+pub fn assert_leads_to(path: &Path, source: &Path) {
+    if path.is_symlink() {
+        assert_eq!(
+            fs::canonicalize(path).unwrap(),
+            fs::canonicalize(source).unwrap()
+        );
+        return;
+    }
+    let content = fs::read_to_string(path).unwrap();
+    let source: PathBuf = source.components().collect();
+    let marker = format!(
+        "<!-- Managed by harsync: points to {} -->\n",
+        source.display()
+    );
+    assert!(
+        cfg!(windows) && content.starts_with(&marker),
+        "{}: {content}",
+        path.display()
+    );
 }

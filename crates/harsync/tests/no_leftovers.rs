@@ -1,14 +1,11 @@
 //! End-to-end teardown: nothing harsync created survives once it is undeclared.
-//!
-//! Unix only, because the assertions inspect symlinks.
-#![cfg(unix)]
 
 mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use common::harsync_cmd;
+use common::{assert_leads_to, harsync_cmd};
 
 /// Recursively collects every entry name (files, symlinks, dirs) beneath `root`.
 fn walk_entries(root: &Path) -> Vec<PathBuf> {
@@ -195,6 +192,9 @@ skills = ["extra-skill"]
     assert!(lock_path.is_file());
     assert!(home.join(".claude/skills/pack-skill").is_symlink());
     assert!(home.join(".kiro/skills/pack-skill").is_symlink());
+    for file in [".claude/CLAUDE.md", ".codex/AGENTS.md"] {
+        assert_leads_to(&home.join(file), &home.join(".agents/AGENTS.md"));
+    }
     assert!(!state_dir.join("pending.json").exists());
 
     // Zero hidden/manifest/temp leftovers anywhere in source skills or harness dirs.
