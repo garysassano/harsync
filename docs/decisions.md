@@ -56,3 +56,13 @@ Rust 1.100 stabilised Cargo's own lints (`[lints.cargo]`). The workspace denies 
 ## 12. Declarative plain-directory bundles instead of an imperative `install` command
 
 Standalone third-party skills published outside an Agent Plugins `plugin.json` manifest are declared under `[bundles.<name>]` with `path = "<relative-dir>"` rather than fetched via an imperative `harsync install` command. That keeps `config.toml` as the single declarative source of truth and gives plain skill directories the same `rev` pinning, `harsync.lock` `sha256:` file digests, local-edit protection, and `harsync bundle update` lifecycle as Agent Plugins bundles.
+
+## 13. Windows without symlink rights: junctions always, pointer files only as a fallback
+
+Windows lets an account create symlinks only with Developer Mode or as an administrator, so 0.4.0 failed there for everyone else. Asking people to turn on Developer Mode fixes one computer at a time and is often not theirs to decide.
+
+- **Skill links are always junctions**, also where a symlink would work, so there is one behaviour to test. Every account may create them, and Windows, the harnesses and Rust's standard library read them like directory symlinks. They need a local drive, so a network source is refused while planning. The `junction` crate creates them, because the standard library's `junction_point` is unstable.
+- **Instructions stay symlinks where possible.** Junctions only exist for folders, so where a file symlink fails for lack of rights (error 1314, and no other error), `harsync` writes a pointer file. Agents without an import have to follow a sentence to reach the instructions, which is weaker than a symlink, so it is not the default.
+- **Not a copy of the instructions**: it would be out of date after every edit until the next `harsync apply`. **Not a hard link**: editors that save by replacing the file break it silently.
+- **A pointer file is recognised by its content**, and `state.json` keeps the hash of the one written, so an outdated one is replaced silently while a hand-edited one is backed up. One that already matches is left alone even if symlinks have become possible, so that turning Developer Mode on or off does not make files change back and forth.
+- **CI runs the tests as a standard user on Windows too**, because GitHub's runners are elevated and would hide code that needs a symlink.

@@ -132,18 +132,20 @@ fn create_temp_sibling(
     )
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
 
+    #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
+    #[cfg(unix)]
     #[test]
     fn existing_directories_and_shared_files_keep_their_permissions() {
+        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("tree");
         fs::create_dir(&dir).unwrap();
@@ -165,6 +167,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn new_private_and_native_files_are_owner_only() {
         let tmp = tempfile::tempdir().unwrap();
@@ -183,12 +186,12 @@ mod tests {
     fn symlinks_are_refused_and_no_temp_file_is_left() {
         let tmp = tempfile::tempdir().unwrap();
         let real = tmp.path().join("real");
-        fs::write(&real, "old").unwrap();
+        fs::create_dir(&real).unwrap();
         let link = tmp.path().join("link");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
+        crate::links::create_dir(&real, &link).unwrap();
         let err = atomic_write(&link, b"new", Access::Shared).unwrap_err();
         assert_eq!(crate::classify(&err).0, Code::Conflict);
-        assert_eq!(fs::read_to_string(&real).unwrap(), "old");
+        assert!(link.is_symlink());
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
     }
 }

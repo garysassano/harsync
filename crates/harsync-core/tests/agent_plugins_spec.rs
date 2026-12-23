@@ -108,11 +108,8 @@ mcp = ["remote-docs"]
     assert_eq!(srv.url.as_deref(), Some("https://docs.example.com/mcp"));
 }
 
-#[cfg(unix)]
 #[test]
 fn agent_plugins_rejects_skill_symlink_escaping_repository_root() {
-    use std::os::unix::fs::symlink;
-
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let outside = tmp.path().join("outside-secret-skill");
@@ -135,7 +132,7 @@ fn agent_plugins_rejects_skill_symlink_escaping_repository_root() {
         "---\nname: safe\ndescription: Safe skill\n---\n",
     )
     .unwrap();
-    symlink(&outside, repo.join("plugins/sec/skills/escaped")).unwrap();
+    harsync_core::links::create_dir(&outside, &repo.join("plugins/sec/skills/escaped")).unwrap();
 
     let env = Env::isolated(&home);
     let disc = discover_source(&repo.display().to_string(), None, &env).unwrap();

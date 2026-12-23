@@ -25,6 +25,8 @@ harsync apply --only mcp
 harsync diff --only skills
 ```
 
+On Windows, `harsync apply`, `status` and `doctor` say which harnesses have a pointer file instead of a symlink for their instructions (`pointer_files` and `pointer_file` with `--json`). `harsync diff` cannot tell in advance, because only trying shows whether Windows permits a symlink. See [Windows](configuration.md#windows).
+
 ## Resolving conflicts safely
 
 `harsync` never silently overwrites unmanaged or hand-edited native entries:
@@ -93,4 +95,4 @@ harsync bundle prune --dry-run
 
 ## Disabling or removing a harness
 
-Setting a harness to `false` or deleting its `[harnesses]` entry makes the next `harsync apply` remove what harsync put there: its skill links, its instruction link (restoring the file that was there before) and its unmodified MCP entries. A hand-edited MCP entry is reported as a conflict instead. Entries stay parked, untouched, while an environment variable such as `CLAUDE_CONFIG_DIR` redirects that harness to a directory no profile declares.
+Setting a harness to `false` or deleting its `[harnesses]` entry makes the next `harsync apply` remove what harsync put there: its skill links, its instruction link or pointer file (restoring the file that was there before) and its unmodified MCP entries. A hand-edited MCP entry is reported as a conflict instead. Entries stay parked, untouched, while an environment variable such as `CLAUDE_CONFIG_DIR` redirects that harness to a directory no profile declares.

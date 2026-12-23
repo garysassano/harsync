@@ -363,14 +363,13 @@ mod tests {
         assert_eq!(abs.state_dir(), xdg_state.join("harsync"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn same_path_resolves_symlinks_and_missing_children() {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("real");
         let link = dir.path().join("link");
         std::fs::create_dir_all(&real).unwrap();
-        std::os::unix::fs::symlink(&real, &link).unwrap();
+        crate::links::create_dir(&real, &link).unwrap();
 
         assert!(same_path(&real, &link));
         assert!(same_path(

@@ -7,7 +7,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use common::harsync_cmd;
+use common::{assert_leads_to, harsync_cmd};
 
 fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -76,7 +76,7 @@ fn restoring_instructions_and_writing_a_lockfile_keep_permissions() {
     assert_eq!(mode(&tree), 0o755);
     assert!(tree.join("harsync.lock").is_file());
     run(&["apply"]);
-    assert!(claude_md.is_symlink());
+    assert_leads_to(&claude_md, &home.join(".agents/AGENTS.md"));
 
     write_config(false);
     run(&["apply"]);

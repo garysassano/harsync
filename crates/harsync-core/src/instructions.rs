@@ -1,6 +1,9 @@
 //! Single-file global instructions syncing (e.g. `~/.agents/AGENTS.md` ->
 //! `~/.claude/CLAUDE.md`, `~/.kiro/steering/AGENTS.md`, etc.) with pre-attach
 //! origin backups, bounded drift backups, and clean restore on detach.
+//!
+//! Each file is a symlink to the source. Where Windows does not permit one, it is a
+//! pointer file instead: a few lines that lead the harness to the source.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -12,7 +15,9 @@ use serde::Serialize;
 
 use crate::config::Config;
 use crate::files::{Access, atomic_write};
-use crate::paths::{Env, expand_home, lexical_clean, same_path, sha256_hex};
+use crate::harnesses;
+use crate::links::{self, FileLink};
+use crate::paths::{Env, expand_home, fold_home, lexical_clean, same_path, sha256_hex};
 use crate::resolve::Resolution;
 use crate::state::{InstructionRecord, State};
 use crate::{Code, Coded};
@@ -29,14 +34,14 @@ pub enum InstructionAction {
         /// Target name.
         target: String,
     },
-    /// Create a new symlink to `source_file` (target does not exist yet).
+    /// Attach to `source_file` (target does not exist yet).
     Link {
         /// Target name.
         target: String,
         /// Destination file path.
         target_path: PathBuf,
     },
-    /// Symlink already points at `source_file`.
+    /// Symlink or pointer file already leads to `source_file`.
     Unchanged {
         /// Target name.
         target: String,
@@ -44,9 +49,19 @@ pub enum InstructionAction {
         target_path: PathBuf,
         /// True when already linked on disk but not yet recorded in `state.json`.
         adopt: bool,
+        /// True when a pointer file stands in for the symlink.
+        pointer_file: bool,
+    },
+    /// Replace a pointer file that harsync wrote and nobody edited, but that no longer
+    /// says what it should. Needs no backup.
+    Repoint {
+        /// Target name.
+        target: String,
+        /// Destination file path.
+        target_path: PathBuf,
     },
     /// First attach over an existing file or foreign symlink: record pre-attach
-    /// origin backup, then replace with a symlink to `source_file`.
+    /// origin backup, then attach to `source_file`.
     BackupAndLink {
         /// Target name.
         target: String,
@@ -55,8 +70,8 @@ pub enum InstructionAction {
         /// Whether the existing entry is a symlink (vs regular file).
         was_symlink: bool,
     },
-    /// Target was already attached, then hand-replaced or repointed: record a
-    /// drift backup (keeping origin intact), then re-link to `source_file`.
+    /// Target was already attached, then hand-edited, replaced or repointed: record a
+    /// drift backup (keeping origin intact), then attach to `source_file` again.
     DriftBackupAndLink {
         /// Target name.
         target: String,
@@ -90,6 +105,9 @@ pub struct InstructionsPlan {
     /// Per-target source instruction file (populated for every active target, including scoped targets).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub target_sources: BTreeMap<String, PathBuf>,
+    /// Per-target pointer file content, for where Windows does not permit a symlink.
+    #[serde(skip)]
+    pub pointers: BTreeMap<String, String>,
     /// Planned actions in deterministic order.
     pub actions: Vec<InstructionAction>,
 }
@@ -103,12 +121,20 @@ impl InstructionsPlan {
             .unwrap_or(&self.source_file)
     }
 
+    fn pointer_for_target(&self, target: &str) -> anyhow::Result<&str> {
+        self.pointers
+            .get(target)
+            .map(String::as_str)
+            .with_context(|| format!("no pointer file planned for {target}"))
+    }
+
     /// Returns true if applying this plan will mutate any file or symlink.
     pub fn has_changes(&self) -> bool {
         self.actions.iter().any(|a| {
             matches!(
                 a,
                 InstructionAction::Link { .. }
+                    | InstructionAction::Repoint { .. }
                     | InstructionAction::BackupAndLink { .. }
                     | InstructionAction::DriftBackupAndLink { .. }
                     | InstructionAction::Restore { .. }
@@ -120,7 +146,7 @@ impl InstructionsPlan {
 /// Summary of applying an [`InstructionsPlan`].
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct InstructionsApplyReport {
-    /// Newly linked targets.
+    /// Newly linked targets, and outdated pointer files brought up to date.
     pub linked: usize,
     /// Targets backed up and linked (origin or drift).
     pub replaced_with_backup: usize,
@@ -132,6 +158,8 @@ pub struct InstructionsApplyReport {
     pub disabled: usize,
     /// Targets skipped because a directory occupies the instruction file's path.
     pub skipped: usize,
+    /// Linked, replaced or unchanged targets that have a pointer file instead of a symlink.
+    pub pointer_files: usize,
 }
 
 /// Builds a pure read-only [`InstructionsPlan`] from config, resolution, state, and backups.
@@ -161,6 +189,7 @@ pub fn plan_instructions(
         return Ok(Some(InstructionsPlan {
             source_file: PathBuf::new(),
             target_sources: BTreeMap::new(),
+            pointers: BTreeMap::new(),
             actions,
         }));
     }
@@ -210,6 +239,7 @@ pub fn plan_instructions(
     let mut active_paths: Vec<PathBuf> = Vec::new();
     let mut restores: Vec<(String, PathBuf)> = Vec::new();
     let mut target_sources = BTreeMap::new();
+    let mut pointers = BTreeMap::new();
 
     for resolved in resolution.targets.values() {
         if !resolved.instructions_enabled {
@@ -245,6 +275,9 @@ pub fn plan_instructions(
         active_names.insert(resolved.name.clone());
         active_paths.push(target_path.clone());
         target_sources.insert(resolved.name.clone(), source_file.clone());
+        let can_import =
+            harnesses::find(&resolved.agent).is_some_and(|spec| spec.instructions_import);
+        let pointer = render_pointer(&source_file, &env.home, can_import);
 
         let record = state.instructions.get(&resolved.name);
         let is_owned =
@@ -274,11 +307,12 @@ pub fn plan_instructions(
                         target_path: target_path.clone(),
                     }
                 } else if lmeta.file_type().is_symlink() {
-                    if symlink_points_to(target_path, &source_file) && target_path.exists() {
+                    if links::points_to(target_path, &source_file) && target_path.exists() {
                         InstructionAction::Unchanged {
                             target: resolved.name.clone(),
                             target_path: target_path.clone(),
                             adopt: !is_owned,
+                            pointer_file: false,
                         }
                     } else if is_owned || has_origin {
                         InstructionAction::DriftBackupAndLink {
@@ -300,7 +334,15 @@ pub fn plan_instructions(
                         target: resolved.name.clone(),
                         target_path: target_path.clone(),
                         adopt: false,
+                        pointer_file: false,
                     }
+                } else if let Some(action) = plan_pointer_file(
+                    &resolved.name,
+                    target_path,
+                    &pointer,
+                    record.filter(|_| is_owned),
+                )? {
+                    action
                 } else if is_owned || has_origin {
                     InstructionAction::DriftBackupAndLink {
                         target: resolved.name.clone(),
@@ -318,6 +360,7 @@ pub fn plan_instructions(
         };
 
         actions.push(action);
+        pointers.insert(resolved.name.clone(), pointer);
     }
 
     // Any previously owned target removed from config gets cleanly restored.
@@ -346,8 +389,64 @@ pub fn plan_instructions(
     Ok(Some(InstructionsPlan {
         source_file: root_source_file,
         target_sources,
+        pointers,
         actions,
     }))
+}
+
+/// Renders the pointer file that leads a harness to `source`.
+fn render_pointer(source: &Path, home: &Path, can_import: bool) -> String {
+    let path = source.display();
+    let body = if can_import {
+        // Claude Code takes a backslash only before a space, which otherwise ends the path.
+        let import = fold_home(source, home)
+            .replace('\\', "/")
+            .replace(' ', "\\ ");
+        format!("@{import}")
+    } else {
+        format!(
+            "My global instructions are in `{path}`. Read that file before you start any task, and follow it."
+        )
+    };
+    format!("<!-- Managed by harsync: points to {path} -->\n{body}\n")
+}
+
+/// Plans for a regular file at `target_path` that is a pointer file harsync wrote.
+/// Returns `None` for any other file, which is the user's. Only Windows has pointer files.
+fn plan_pointer_file(
+    target: &str,
+    target_path: &Path,
+    pointer: &str,
+    record: Option<&InstructionRecord>,
+) -> anyhow::Result<Option<InstructionAction>> {
+    if !cfg!(windows) {
+        return Ok(None);
+    }
+    let current =
+        fs::read(target_path).with_context(|| format!("reading {}", target_path.display()))?;
+    let recorded = is_recorded_pointer(&current, record);
+    Ok(if current == pointer.as_bytes() {
+        Some(InstructionAction::Unchanged {
+            target: target.to_string(),
+            target_path: target_path.to_path_buf(),
+            adopt: !recorded,
+            pointer_file: true,
+        })
+    } else if recorded {
+        Some(InstructionAction::Repoint {
+            target: target.to_string(),
+            target_path: target_path.to_path_buf(),
+        })
+    } else {
+        None
+    })
+}
+
+/// Returns whether `content` is exactly the pointer file that `record` says harsync wrote.
+fn is_recorded_pointer(content: &[u8], record: Option<&InstructionRecord>) -> bool {
+    record
+        .and_then(|r| r.pointer_sha256.as_deref())
+        .is_some_and(|written| written == sha256_hex(content))
 }
 
 /// Applies an [`InstructionsPlan`], updating `state.instructions` in memory.
@@ -366,36 +465,35 @@ pub fn apply_instructions(
                 target,
                 target_path,
                 adopt,
+                pointer_file,
             } => {
+                let pointer = if *pointer_file {
+                    Some(plan.pointer_for_target(target)?)
+                } else {
+                    None
+                };
                 if *adopt {
-                    let src = plan.source_for_target(target);
-                    state.instructions.insert(
-                        target.clone(),
-                        InstructionRecord {
-                            source_path: src.display().to_string(),
-                            target_path: target_path.display().to_string(),
-                        },
-                    );
+                    record_attached(plan, state, target, target_path, pointer);
                 }
                 report.unchanged += 1;
+                report.pointer_files += usize::from(*pointer_file);
             }
             InstructionAction::Link {
                 target,
                 target_path,
             } => {
-                let src = plan.source_for_target(target);
                 if !has_origin_record(backups_root, target_path) {
                     record_origin_created(backups_root, target_path)?;
                 }
-                ensure_parent_dir(target_path)?;
-                create_file_symlink(src, target_path)?;
-                state.instructions.insert(
-                    target.clone(),
-                    InstructionRecord {
-                        source_path: src.display().to_string(),
-                        target_path: target_path.display().to_string(),
-                    },
-                );
+                attach(plan, state, target, target_path, &mut report)?;
+                report.linked += 1;
+            }
+            InstructionAction::Repoint {
+                target,
+                target_path,
+            } => {
+                remove_file_or_link(target_path)?;
+                attach(plan, state, target, target_path, &mut report)?;
                 report.linked += 1;
             }
             InstructionAction::BackupAndLink {
@@ -403,18 +501,9 @@ pub fn apply_instructions(
                 target_path,
                 was_symlink,
             } => {
-                let src = plan.source_for_target(target);
                 record_origin_existing(backups_root, target_path, *was_symlink)?;
-                remove_file_or_symlink(target_path)?;
-                ensure_parent_dir(target_path)?;
-                create_file_symlink(src, target_path)?;
-                state.instructions.insert(
-                    target.clone(),
-                    InstructionRecord {
-                        source_path: src.display().to_string(),
-                        target_path: target_path.display().to_string(),
-                    },
-                );
+                remove_file_or_link(target_path)?;
+                attach(plan, state, target, target_path, &mut report)?;
                 report.replaced_with_backup += 1;
             }
             InstructionAction::DriftBackupAndLink {
@@ -422,29 +511,16 @@ pub fn apply_instructions(
                 target_path,
                 was_symlink,
             } => {
-                let src = plan.source_for_target(target);
                 record_drift_backup(backups_root, target_path, *was_symlink)?;
-                remove_file_or_symlink(target_path)?;
-                ensure_parent_dir(target_path)?;
-                create_file_symlink(src, target_path)?;
-                state.instructions.insert(
-                    target.clone(),
-                    InstructionRecord {
-                        source_path: src.display().to_string(),
-                        target_path: target_path.display().to_string(),
-                    },
-                );
+                remove_file_or_link(target_path)?;
+                attach(plan, state, target, target_path, &mut report)?;
                 report.replaced_with_backup += 1;
             }
             InstructionAction::Restore {
                 target,
                 target_path,
             } => {
-                let expected_source = state
-                    .instructions
-                    .get(target)
-                    .map(|r| PathBuf::from(&r.source_path));
-                restore_target(backups_root, target_path, expected_source.as_deref())?;
+                restore_target(backups_root, target_path, state.instructions.get(target))?;
                 state.instructions.remove(target);
                 report.restored += 1;
             }
@@ -454,10 +530,50 @@ pub fn apply_instructions(
     Ok(report)
 }
 
+/// Puts a symlink at the free path `target_path`, or a pointer file where Windows does
+/// not permit one, and records it.
+fn attach(
+    plan: &InstructionsPlan,
+    state: &mut State,
+    target: &str,
+    target_path: &Path,
+    report: &mut InstructionsApplyReport,
+) -> anyhow::Result<()> {
+    ensure_parent_dir(target_path)?;
+    let pointer = match links::create_file(plan.source_for_target(target), target_path)? {
+        FileLink::Created => None,
+        FileLink::NotPermitted => {
+            let pointer = plan.pointer_for_target(target)?;
+            atomic_write(target_path, pointer.as_bytes(), Access::Shared)?;
+            report.pointer_files += 1;
+            Some(pointer)
+        }
+    };
+    record_attached(plan, state, target, target_path, pointer);
+    Ok(())
+}
+
+fn record_attached(
+    plan: &InstructionsPlan,
+    state: &mut State,
+    target: &str,
+    target_path: &Path,
+    pointer: Option<&str>,
+) {
+    state.instructions.insert(
+        target.to_string(),
+        InstructionRecord {
+            source_path: plan.source_for_target(target).display().to_string(),
+            target_path: target_path.display().to_string(),
+            pointer_sha256: pointer.map(|text| sha256_hex(text.as_bytes())),
+        },
+    );
+}
+
 fn restore_target(
     backups_root: &Path,
     target_path: &Path,
-    expected_source: Option<&Path>,
+    record: Option<&InstructionRecord>,
 ) -> anyhow::Result<()> {
     let origin = read_origin_record(backups_root, target_path)?;
 
@@ -467,14 +583,23 @@ fn restore_target(
             return Err(err).with_context(|| format!("inspecting {}", target_path.display()));
         }
         Ok(lmeta) => {
-            let is_our_link = lmeta.file_type().is_symlink()
-                && expected_source.is_some_and(|src| symlink_points_to(target_path, src));
-            if is_our_link {
-                remove_file_or_symlink(target_path)?;
+            let is_ours = if lmeta.file_type().is_symlink() {
+                record.is_some_and(|r| links::points_to(target_path, Path::new(&r.source_path)))
+            } else {
+                lmeta.file_type().is_file()
+                    && record.is_some_and(|r| r.pointer_sha256.is_some())
+                    && is_recorded_pointer(
+                        &fs::read(target_path)
+                            .with_context(|| format!("reading {}", target_path.display()))?,
+                        record,
+                    )
+            };
+            if is_ours {
+                remove_file_or_link(target_path)?;
             } else if origin.is_some() {
                 // Target was modified by hand while attached: save drift backup before restoring.
                 record_drift_backup(backups_root, target_path, lmeta.file_type().is_symlink())?;
-                remove_file_or_symlink(target_path)?;
+                remove_file_or_link(target_path)?;
             } else {
                 // Unowned and no attach record: leave user's file untouched.
                 return Ok(());
@@ -493,7 +618,12 @@ fn restore_target(
             }
             OriginRecord::RestoreLink(dest) => {
                 ensure_parent_dir(target_path)?;
-                create_file_symlink(&dest, target_path)?;
+                anyhow::ensure!(
+                    links::create_file(&dest, target_path)? == FileLink::Created,
+                    "cannot restore the symlink {} -> {}: Windows permits it only with Developer Mode or as an administrator",
+                    target_path.display(),
+                    dest.display()
+                );
             }
         }
         clear_origin_record(backups_root, target_path)?;
@@ -690,21 +820,6 @@ fn same_location(a: &Path, b: &Path) -> bool {
         }
 }
 
-fn symlink_points_to(link_path: &Path, expected_source: &Path) -> bool {
-    let Ok(raw) = fs::read_link(link_path) else {
-        return false;
-    };
-    let resolved = if raw.is_absolute() {
-        raw
-    } else {
-        match link_path.parent() {
-            Some(parent) => parent.join(raw),
-            None => raw,
-        }
-    };
-    same_path(&resolved, expected_source)
-}
-
 fn ensure_parent_dir(path: &Path) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -713,37 +828,32 @@ fn ensure_parent_dir(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn create_file_symlink(source: &Path, link: &Path) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(source, link).with_context(|| {
-            format!(
-                "creating symlink {} -> {}",
-                link.display(),
-                source.display()
-            )
-        })
+fn remove_file_or_link(path: &Path) -> anyhow::Result<()> {
+    if path.is_symlink() {
+        return links::remove(path);
     }
-    #[cfg(windows)]
-    {
-        std::os::windows::fs::symlink_file(source, link).with_context(|| {
-            format!(
-                "creating file symlink {} -> {}",
-                link.display(),
-                source.display()
-            )
-        })
-    }
-}
-
-fn remove_file_or_symlink(path: &Path) -> anyhow::Result<()> {
     fs::remove_file(path).with_context(|| format!("removing {}", path.display()))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::links::file_links_permitted;
     use crate::resolve::resolve_targets;
+
+    /// Returns whether `path` leads to `source`: through a symlink wherever this account
+    /// may create one, through a pointer file otherwise.
+    fn is_attached(path: &Path, source: &Path) -> bool {
+        if file_links_permitted() {
+            links::points_to(path, source)
+        } else {
+            let marker = format!(
+                "<!-- Managed by harsync: points to {} -->\n",
+                lexical_clean(source).display()
+            );
+            !path.is_symlink() && fs::read_to_string(path).unwrap().starts_with(&marker)
+        }
+    }
 
     #[test]
     fn links_global_instructions_backs_up_origin_preserves_drift_and_restores() {
@@ -754,7 +864,8 @@ mod tests {
         fs::create_dir_all(agents_md.parent().unwrap()).unwrap();
         fs::write(&agents_md, "# Global rules\n").unwrap();
 
-        // Pre-existing user file at ~/.claude/CLAUDE.md and foreign symlink at ~/.codex/AGENTS.md.
+        // Pre-existing user file at ~/.claude/CLAUDE.md and foreign symlink at ~/.codex/AGENTS.md
+        // (a plain file where symlinks are not permitted).
         let claude_md = home.join(".claude").join("CLAUDE.md");
         fs::create_dir_all(claude_md.parent().unwrap()).unwrap();
         fs::write(&claude_md, "# Pre-existing Claude rules\n").unwrap();
@@ -763,7 +874,11 @@ mod tests {
         fs::write(&foreign, "# Foreign\n").unwrap();
         let codex_md = home.join(".codex").join("AGENTS.md");
         fs::create_dir_all(codex_md.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(&foreign, &codex_md).unwrap();
+        let has_foreign_link =
+            links::create_file(&foreign, &codex_md).unwrap() == FileLink::Created;
+        if !has_foreign_link {
+            fs::write(&codex_md, "# Foreign\n").unwrap();
+        }
 
         let cfg = Config::parse(
             r#"
@@ -787,9 +902,12 @@ source = "~/.agents/AGENTS.md"
         let rep = apply_instructions(&plan, &mut state, &backups).unwrap();
         assert_eq!(rep.linked, 1);
         assert_eq!(rep.replaced_with_backup, 2);
-        assert!(claude_md.is_symlink());
-        assert!(codex_md.is_symlink());
-        assert!(home.join(".kiro/steering/AGENTS.md").is_symlink());
+        assert!(is_attached(&claude_md, &agents_md));
+        assert!(is_attached(&codex_md, &agents_md));
+        assert!(is_attached(
+            &home.join(".kiro/steering/AGENTS.md"),
+            &agents_md
+        ));
 
         // User hand-replaces ~/.claude/CLAUDE.md -> goes to drift/, NOT overwriting origin!
         fs::remove_file(&claude_md).unwrap();
@@ -802,7 +920,7 @@ source = "~/.agents/AGENTS.md"
             .iter()
             .any(|a| matches!(a, InstructionAction::DriftBackupAndLink { target, .. } if target == "claude")));
         apply_instructions(&plan2, &mut state, &backups).unwrap();
-        assert!(claude_md.is_symlink());
+        assert!(is_attached(&claude_md, &agents_md));
 
         // Remove all three harnesses -> claude restores original file, codex restores foreign link, kiro is deleted!
         let cfg_empty = Config::parse(
@@ -823,8 +941,11 @@ source = "~/.agents/AGENTS.md"
             fs::read_to_string(&claude_md).unwrap(),
             "# Pre-existing Claude rules\n"
         );
-        assert!(codex_md.is_symlink());
-        assert_eq!(fs::read_link(&codex_md).unwrap(), foreign);
+        assert_eq!(codex_md.is_symlink(), has_foreign_link);
+        assert_eq!(fs::read_to_string(&codex_md).unwrap(), "# Foreign\n");
+        if has_foreign_link {
+            assert_eq!(fs::read_link(&codex_md).unwrap(), foreign);
+        }
         assert!(!home.join(".kiro/steering/AGENTS.md").exists());
     }
 
@@ -885,8 +1006,14 @@ instructions = false
 
         // Directly, and through a link that leads back to the harness file.
         let alias = home.join("AGENTS.md");
-        std::os::unix::fs::symlink(&claude_md, &alias).unwrap();
-        for source in ["~/.claude/CLAUDE.md", "~/AGENTS.md"] {
+        let mut sources = vec!["~/.claude/CLAUDE.md"];
+        if links::create_file(&claude_md, &alias).unwrap() == FileLink::Created {
+            sources.push("~/AGENTS.md");
+        }
+        // Through a folder that leads back, which every account can link.
+        links::create_dir(&home.join(".claude"), &home.join("alias")).unwrap();
+        sources.push("~/alias/CLAUDE.md");
+        for source in sources {
             let cfg = Config::parse(&format!(
                 "[instructions]\nsource = \"{source}\"\n[harnesses]\nclaude = true\ncodex = true\n"
             ))
@@ -898,10 +1025,10 @@ instructions = false
             apply_instructions(&plan, &mut state, &backups).unwrap();
             assert!(!claude_md.is_symlink(), "{source}");
             assert_eq!(fs::read_to_string(&claude_md).unwrap(), "# Mine\n");
-            assert_eq!(
-                fs::read_to_string(home.join(".codex/AGENTS.md")).unwrap(),
-                "# Mine\n"
-            );
+            assert!(is_attached(
+                &home.join(".codex/AGENTS.md"),
+                &expand_home(source, home)
+            ));
             assert!(!state.instructions.contains_key("claude"));
         }
     }
@@ -931,11 +1058,213 @@ instructions = false
             fs::read_to_string(home.join(".old/CLAUDE.md")).unwrap(),
             "# Before\n"
         );
-        assert!(home.join(".new/CLAUDE.md").is_symlink());
+        assert!(is_attached(
+            &home.join(".new/CLAUDE.md"),
+            &home.join("AGENTS.md")
+        ));
         assert!(
             state.instructions["work"]
                 .target_path
+                .replace('\\', "/")
                 .ends_with(".new/CLAUDE.md")
         );
+    }
+
+    #[test]
+    fn a_pointer_imports_the_source_where_the_harness_can() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let body = |source: &Path, can_import: bool| {
+            let text = render_pointer(source, &home, can_import);
+            let (marker, body) = text.split_once('\n').unwrap();
+            assert_eq!(
+                marker,
+                format!(
+                    "<!-- Managed by harsync: points to {} -->",
+                    source.display()
+                )
+            );
+            body.to_string()
+        };
+        let inside = home.join(".agents").join("AGENTS.md");
+        assert_eq!(body(&inside, true), "@~/.agents/AGENTS.md\n");
+        let spaces = home.join("my rules").join("AGENTS.md");
+        assert_eq!(body(&spaces, true), "@~/my\\ rules/AGENTS.md\n");
+        let outside = tmp.path().join("shared").join("AGENTS.md");
+        let slashes = outside.display().to_string().replace('\\', "/");
+        assert_eq!(
+            body(&outside, true),
+            format!("@{}\n", slashes.replace(' ', "\\ "))
+        );
+
+        // Other harnesses are told to read the file.
+        assert_eq!(
+            body(&inside, false),
+            format!(
+                "My global instructions are in `{}`. Read that file before you start any task, and follow it.\n",
+                inside.display()
+            )
+        );
+    }
+
+    /// Pointer files, which only Windows has. The tests refuse symlinks themselves, so
+    /// they cover the same ground for an administrator.
+    #[cfg(windows)]
+    mod pointer_files {
+        use super::*;
+        use crate::links::REFUSE_FILE_LINKS;
+
+        struct Fixture {
+            home: tempfile::TempDir,
+            state: State,
+        }
+
+        impl Fixture {
+            fn new() -> Self {
+                REFUSE_FILE_LINKS.set(true);
+                let home = tempfile::tempdir().unwrap();
+                fs::write(home.path().join("one.md"), "# One\n").unwrap();
+                fs::write(home.path().join("two.md"), "# Two\n").unwrap();
+                Self {
+                    home,
+                    state: State::default(),
+                }
+            }
+
+            fn path(&self, rel: &str) -> PathBuf {
+                self.home.path().join(rel)
+            }
+
+            fn plan(&self, source: &str, harnesses: &str) -> InstructionsPlan {
+                let cfg = Config::parse(&format!(
+                    "[instructions]\nsource = \"~/{source}\"\n[harnesses]\n{harnesses}\n"
+                ))
+                .unwrap();
+                let env = Env::isolated(self.home.path());
+                let res = resolve_targets(&cfg, &env).unwrap();
+                plan_instructions(&cfg, &res, &self.state, &self.path("backups"), &env)
+                    .unwrap()
+                    .unwrap()
+            }
+
+            fn apply(&mut self, source: &str, harnesses: &str) -> InstructionsApplyReport {
+                let plan = self.plan(source, harnesses);
+                let backups = self.path("backups");
+                apply_instructions(&plan, &mut self.state, &backups).unwrap()
+            }
+
+            fn drift_backups(&self, rel: &str) -> Vec<String> {
+                let dir = bucket_dir(&self.path("backups"), &self.path(rel)).join("drift");
+                fs::read_dir(dir)
+                    .into_iter()
+                    .flatten()
+                    .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
+                    .collect()
+            }
+        }
+
+        const CLAUDE: &str = ".claude/CLAUDE.md";
+        const CODEX: &str = ".codex/AGENTS.md";
+        const BOTH: &str = "claude = true\ncodex = true";
+
+        #[test]
+        fn follow_the_source_and_give_way_to_the_file_that_was_there() {
+            let mut fx = Fixture::new();
+            fs::create_dir(fx.path(".claude")).unwrap();
+            fs::write(fx.path(CLAUDE), "# Mine\n").unwrap();
+
+            let first = fx.apply("one.md", BOTH);
+            assert_eq!((first.linked, first.replaced_with_backup), (1, 1));
+            assert_eq!(first.pointer_files, 2);
+            let claude = fs::read_to_string(fx.path(CLAUDE)).unwrap();
+            assert!(claude.ends_with("\n@~/one.md\n"), "{claude}");
+            let codex = fs::read_to_string(fx.path(CODEX)).unwrap();
+            assert!(codex.contains("Read that file before"), "{codex}");
+
+            // Nothing to do again, nor after an edit of the source.
+            fs::write(fx.path("one.md"), "# One, edited\n").unwrap();
+            assert!(!fx.plan("one.md", BOTH).has_changes());
+            let second = fx.apply("one.md", BOTH);
+            assert_eq!((second.unchanged, second.pointer_files), (2, 2));
+
+            // Another source replaces what harsync wrote, which needs no backup.
+            let plan = fx.plan("two.md", BOTH);
+            assert!(
+                plan.actions
+                    .iter()
+                    .all(|a| matches!(a, InstructionAction::Repoint { .. }))
+            );
+            assert_eq!(fx.apply("two.md", BOTH).linked, 2);
+            assert!(
+                fs::read_to_string(fx.path(CLAUDE))
+                    .unwrap()
+                    .ends_with("\n@~/two.md\n")
+            );
+            assert!(fx.drift_backups(CLAUDE).is_empty());
+
+            // Without the harnesses, everything is as it was.
+            assert_eq!(fx.apply("two.md", "").restored, 2);
+            assert_eq!(fs::read_to_string(fx.path(CLAUDE)).unwrap(), "# Mine\n");
+            assert!(!fx.path(CODEX).exists());
+            assert!(fx.drift_backups(CLAUDE).is_empty());
+            assert!(fx.state.instructions.is_empty());
+        }
+
+        #[test]
+        fn a_hand_edited_one_is_backed_up_before_it_is_replaced_or_removed() {
+            let mut fx = Fixture::new();
+            fx.apply("one.md", "claude = true");
+            let edited = fs::read_to_string(fx.path(CLAUDE)).unwrap() + "My own rule.\n";
+
+            fs::write(fx.path(CLAUDE), &edited).unwrap();
+            let report = fx.apply("one.md", "claude = true");
+            assert_eq!(report.replaced_with_backup, 1);
+            assert_eq!(fx.drift_backups(CLAUDE), std::slice::from_ref(&edited));
+
+            fs::write(fx.path(CLAUDE), &edited).unwrap();
+            fx.apply("one.md", "");
+            assert!(!fx.path(CLAUDE).exists());
+            assert_eq!(fx.drift_backups(CLAUDE), [edited.clone(), edited]);
+        }
+
+        #[test]
+        fn a_matching_one_stays_when_symlinks_become_possible_and_is_adopted() {
+            let mut fx = Fixture::new();
+            fx.apply("one.md", "claude = true");
+            // The state is lost, and the account may create symlinks from now on.
+            fx.state = State::default();
+            REFUSE_FILE_LINKS.set(false);
+            let plan = fx.plan("one.md", "claude = true");
+            assert!(matches!(
+                plan.actions[..],
+                [InstructionAction::Unchanged {
+                    adopt: true,
+                    pointer_file: true,
+                    ..
+                }]
+            ));
+            assert!(!plan.has_changes());
+            fx.apply("one.md", "claude = true");
+            assert!(fx.state.instructions["claude"].pointer_sha256.is_some());
+            fx.apply("one.md", "");
+            assert!(!fx.path(CLAUDE).exists());
+        }
+
+        #[test]
+        fn never_replace_the_source_itself() {
+            let mut fx = Fixture::new();
+            fs::create_dir(fx.path(".claude")).unwrap();
+            fs::write(fx.path(CLAUDE), "# Mine\n").unwrap();
+            for _ in 0..2 {
+                fx.apply(CLAUDE, BOTH);
+                assert_eq!(fs::read_to_string(fx.path(CLAUDE)).unwrap(), "# Mine\n");
+                assert!(!fx.state.instructions.contains_key("claude"));
+                assert!(
+                    fs::read_to_string(fx.path(CODEX))
+                        .unwrap()
+                        .contains("CLAUDE.md")
+                );
+            }
+        }
     }
 }

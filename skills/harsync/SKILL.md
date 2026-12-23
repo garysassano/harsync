@@ -26,6 +26,7 @@ Pass `--json` for structured output. Leave `harsync`'s stderr alone: on failure 
 
 ## Guardrails
 
+- On Windows, skill links are junctions, and an instructions file that starts with `<!-- Managed by harsync: points to ... -->` is a pointer file standing in for a symlink. Edit the file it names, never the pointer file.
 - Never print or commit secret values (API keys, tokens, headers, or credentials inside MCP configs). MCP servers reference secrets through `pass_env`, `{ from_env = "VAR" }`, or `bearer_token_env` only.
 - Never pass `--force` or `--resolve ...=replace` without first inspecting `harsync diff` and confirming with the user that overwriting a hand-edited or unmanaged native entry is intended.
 - Extra harness profiles (`agent` + `config_dir` under `[harnesses]`) make `harsync` independent of the invoking shell's `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `OPENCODE_CONFIG_DIR`, `PI_CODING_AGENT_DIR` or `DSH_HOME`. If `harsync doctor` reports an undeclared environment redirect, declare the profile rather than unsetting the variable as a workaround.

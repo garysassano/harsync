@@ -10,6 +10,7 @@ use serde::Serialize;
 
 use crate::config::{Config, ROOT_SCOPE};
 use crate::harnesses;
+use crate::links;
 use crate::paths::{Env, canonical_or_clean, expand_home, lexical_clean, same_path, sha256_hex};
 use crate::resolve::{Resolution, ResolvedTarget};
 use crate::state::{SkillLinkRecord, State};
@@ -582,9 +583,7 @@ fn plan_detached_target(
     let mut entries = Vec::new();
     if !dirs_in_use.iter().any(|used| same_path(used, &dir)) {
         for (name, record) in records {
-            let is_ours = resolve_symlink_destination(&dir.join(name))
-                .is_some_and(|dest| same_path(&dest, Path::new(&record.source_path)));
-            if is_ours {
+            if links::points_to(&dir.join(name), Path::new(&record.source_path)) {
                 entries.push(SkillEntryAction::Prune {
                     name: name.clone(),
                     reason: "this target no longer needs the link".to_string(),
@@ -694,6 +693,13 @@ fn plan_single_target(
     }
 
     entries.sort_by(|a, b| entry_name(a).cmp(entry_name(b)));
+    for entry in &entries {
+        if let SkillEntryAction::Link { source_path, .. }
+        | SkillEntryAction::Relink { source_path, .. } = entry
+        {
+            links::check_dir_source(source_path)?;
+        }
+    }
 
     Ok(TargetSkillsPlan {
         target: target.name.clone(),
@@ -720,11 +726,7 @@ fn classify_desired_entry(
     };
 
     if lmeta.file_type().is_symlink() {
-        let resolved = resolve_symlink_destination(entry_path);
-        let points_at_desired = resolved
-            .as_deref()
-            .is_some_and(|dest| same_path(dest, &skill.source_path));
-        if points_at_desired && entry_path.exists() {
+        if links::points_to(entry_path, &skill.source_path) && entry_path.exists() {
             return SkillEntryAction::Unchanged {
                 name: name.to_string(),
                 source_path: skill.source_path.clone(),
@@ -822,7 +824,7 @@ pub fn apply_skills(
             for entry in &target_plan.entries {
                 if let SkillEntryAction::Prune { name, .. } = entry {
                     let link_path = target_plan.target_dir.join(name);
-                    remove_symlink(&link_path)?;
+                    links::remove(&link_path)?;
                     report.pruned += 1;
                 }
             }
@@ -844,7 +846,7 @@ pub fn apply_skills(
             match entry {
                 SkillEntryAction::Link { name, source_path } => {
                     let link_path = target_plan.target_dir.join(name);
-                    create_dir_symlink(source_path, &link_path)?;
+                    links::create_dir(source_path, &link_path)?;
                     owned.insert(
                         name.clone(),
                         SkillLinkRecord {
@@ -856,8 +858,8 @@ pub fn apply_skills(
                 }
                 SkillEntryAction::Relink { name, source_path } => {
                     let link_path = target_plan.target_dir.join(name);
-                    remove_symlink(&link_path)?;
-                    create_dir_symlink(source_path, &link_path)?;
+                    links::remove(&link_path)?;
+                    links::create_dir(source_path, &link_path)?;
                     owned.insert(
                         name.clone(),
                         SkillLinkRecord {
@@ -886,7 +888,7 @@ pub fn apply_skills(
                 }
                 SkillEntryAction::Prune { name, .. } => {
                     let link_path = target_plan.target_dir.join(name);
-                    remove_symlink(&link_path)?;
+                    links::remove(&link_path)?;
                     owned.remove(name);
                     report.pruned += 1;
                 }
@@ -943,13 +945,15 @@ fn replace_with_link_safely(link_path: &Path, source_path: &Path) -> anyhow::Res
     fs::rename(link_path, &parked)
         .with_context(|| format!("parking existing entry {}", link_path.display()))?;
 
-    if let Err(err) = create_dir_symlink(source_path, link_path) {
+    if let Err(err) = links::create_dir(source_path, link_path) {
         let _ = fs::rename(&parked, link_path);
         return Err(err);
     }
 
-    let parked_meta = fs::symlink_metadata(&parked)?;
-    if parked_meta.file_type().is_dir() && !parked_meta.file_type().is_symlink() {
+    let parked_kind = fs::symlink_metadata(&parked)?.file_type();
+    if parked_kind.is_symlink() {
+        links::remove(&parked)?;
+    } else if parked_kind.is_dir() {
         fs::remove_dir_all(&parked)
             .with_context(|| format!("removing parked directory {}", parked.display()))?;
     } else {
@@ -1060,18 +1064,8 @@ fn parse_frontmatter_name(skill_md: &Path) -> Option<String> {
     None
 }
 
-fn resolve_symlink_destination(link_path: &Path) -> Option<PathBuf> {
-    let raw = fs::read_link(link_path).ok()?;
-    let resolved = if raw.is_absolute() {
-        raw
-    } else {
-        link_path.parent()?.join(raw)
-    };
-    Some(lexical_clean(&resolved))
-}
-
 fn links_into_source(link_path: &Path, source_dir: &Path) -> bool {
-    let Some(dest) = resolve_symlink_destination(link_path) else {
+    let Some(dest) = links::destination(link_path) else {
         return false;
     };
     let clean_source = lexical_clean(source_dir);
@@ -1089,39 +1083,6 @@ fn is_within(child: &Path, parent: &Path) -> bool {
     c == p || c.starts_with(&p)
 }
 
-fn create_dir_symlink(source: &Path, link: &Path) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(source, link).with_context(|| {
-            format!(
-                "creating symlink {} -> {}",
-                link.display(),
-                source.display()
-            )
-        })
-    }
-    #[cfg(windows)]
-    {
-        std::os::windows::fs::symlink_dir(source, link).with_context(|| {
-            format!(
-                "creating directory symlink {} -> {}",
-                link.display(),
-                source.display()
-            )
-        })
-    }
-}
-
-fn remove_symlink(link: &Path) -> anyhow::Result<()> {
-    #[cfg(windows)]
-    {
-        if fs::remove_dir(link).is_ok() {
-            return Ok(());
-        }
-    }
-    fs::remove_file(link).with_context(|| format!("removing symlink {}", link.display()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1137,7 +1098,6 @@ mod tests {
         .unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn merge_links_adopt_and_prune_follow_orphan_truth_table() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1174,13 +1134,12 @@ source = "~/.agents/skills"
         fs::create_dir_all(claude_dir.join("local-only")).unwrap();
         let external = home.join("external-skill");
         fs::create_dir_all(&external).unwrap();
-        std::os::unix::fs::symlink(&external, claude_dir.join("ext-live")).unwrap();
-        std::os::unix::fs::symlink(home.join("missing-ext"), claude_dir.join("ext-broken"))
-            .unwrap();
+        links::create_dir(&external, &claude_dir.join("ext-live")).unwrap();
+        links::create_dir(&home.join("missing-ext"), &claude_dir.join("ext-broken")).unwrap();
         write_skill(&src, "extra-unowned", "extra-unowned");
         let manual = src.join("manual-dir");
         fs::create_dir_all(&manual).unwrap();
-        std::os::unix::fs::symlink(&manual, claude_dir.join("manual-link")).unwrap();
+        links::create_dir(&manual, &claude_dir.join("manual-link")).unwrap();
 
         // Remove beta from source -> owned orphan symlink must be pruned.
         fs::remove_dir_all(src.join("beta")).unwrap();
@@ -1195,7 +1154,6 @@ source = "~/.agents/skills"
         assert!(claude_dir.join("manual-link").is_symlink());
     }
 
-    #[cfg(unix)]
     #[test]
     fn follow_source_links_preserves_logical_identity_and_suppresses_prune_when_broken() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1205,8 +1163,7 @@ source = "~/.agents/skills"
 
         let external_repo = home.join("external-repo");
         write_skill(&external_repo, "my-diagrams", "my-diagrams");
-        std::os::unix::fs::symlink(external_repo.join("my-diagrams"), src.join("my-diagrams"))
-            .unwrap();
+        links::create_dir(&external_repo.join("my-diagrams"), &src.join("my-diagrams")).unwrap();
         write_skill(&src, "local-skill", "local-skill");
 
         let cfg = Config::parse(
@@ -1246,7 +1203,6 @@ follow_source_links = true
         assert!(fs::symlink_metadata(home.join(".claude/skills/my-diagrams")).is_ok());
     }
 
-    #[cfg(unix)]
     #[test]
     fn follow_source_links_guards_reject_ancestor_and_target_overlap() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1255,8 +1211,8 @@ follow_source_links = true
         fs::create_dir_all(&src).unwrap();
 
         // Link pointing to ancestor (~/.agents) and link pointing to active target (~/.claude/skills).
-        std::os::unix::fs::symlink(home.join(".agents"), src.join("loop-up")).unwrap();
-        std::os::unix::fs::symlink(home.join(".claude/skills"), src.join("to-target")).unwrap();
+        links::create_dir(&home.join(".agents"), &src.join("loop-up")).unwrap();
+        links::create_dir(&home.join(".claude/skills"), &src.join("to-target")).unwrap();
 
         let disc = discover_skills(&src, true, &[home.join(".claude/skills")]).unwrap();
         assert!(!disc.source_incomplete);
@@ -1268,7 +1224,6 @@ follow_source_links = true
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn local_conflict_is_protected_until_force_and_detach_keeps_local_entries() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1303,6 +1258,25 @@ source = "~/.agents/skills"
         let rep_force = apply_skills(&plan, &mut state, true).unwrap();
         assert_eq!(rep_force.relinked, 1);
         assert!(claude_dir.join("alpha").is_symlink());
+
+        // Also in place of a link to somewhere else, whose target stays.
+        let elsewhere = home.join("elsewhere");
+        write_skill(&elsewhere, "", "mine");
+        links::remove(&claude_dir.join("alpha")).unwrap();
+        links::create_dir(&elsewhere, &claude_dir.join("alpha")).unwrap();
+        let foreign = plan_skills(&cfg, &res, &State::default(), &env)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            apply_skills(&foreign, &mut state, true).unwrap().relinked,
+            1
+        );
+        assert!(links::points_to(
+            &claude_dir.join("alpha"),
+            &src.join("alpha")
+        ));
+        assert!(elsewhere.join("SKILL.md").is_file());
+        assert_eq!(fs::read_dir(&claude_dir).unwrap().count(), 1);
 
         // Detaching claude removes only our link, leaving local files intact.
         fs::create_dir_all(claude_dir.join("my-local")).unwrap();
@@ -1408,7 +1382,6 @@ antigravity = true
         assert!(!state.skills.contains_key("antigravity"));
     }
 
-    #[cfg(unix)]
     fn sync(raw: &str, state: &mut State, env: &Env, force: bool) -> SkillsApplyReport {
         let cfg = Config::parse(raw).unwrap();
         let res = resolve_targets(&cfg, env).unwrap();
@@ -1416,7 +1389,6 @@ antigravity = true
         apply_skills(&plan, state, force).unwrap()
     }
 
-    #[cfg(unix)]
     #[test]
     fn force_never_replaces_skills_when_the_harness_reads_the_source_directly() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1426,7 +1398,7 @@ antigravity = true
         write_skill(&claude_dir, "alpha", "alpha");
         write_skill(&claude_dir, "group/beta", "beta");
         // The same directory under another name.
-        std::os::unix::fs::symlink(&claude_dir, home.join("skills")).unwrap();
+        links::create_dir(&claude_dir, &home.join("skills")).unwrap();
         for source in ["~/.claude/skills", "~/skills"] {
             let report = sync(
                 &format!(
@@ -1443,7 +1415,6 @@ antigravity = true
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn cleanup_follows_recorded_links_and_spares_repointed_ones() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1470,8 +1441,8 @@ antigravity = true
         // Dropping `[skills]` altogether cleans up too, except for a link the user
         // has since pointed at their own directory.
         let beta = home.join(".new/skills/beta");
-        fs::remove_file(&beta).unwrap();
-        std::os::unix::fs::symlink(home.join("mine"), &beta).unwrap();
+        links::remove(&beta).unwrap();
+        links::create_dir(&home.join("mine"), &beta).unwrap();
         let dropped = sync(
             "[harnesses]\nwork = { agent = \"claude\", config_dir = \"~/.new\" }\n",
             &mut state,

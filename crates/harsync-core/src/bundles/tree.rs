@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 
 use super::ensure_inside_root;
+use crate::links;
 use crate::paths::{canonical_or_clean, lexical_clean, sha256_hex};
 use crate::{Code, Coded};
 
@@ -138,11 +139,15 @@ pub(super) fn exists(path: &Path) -> bool {
 }
 
 fn remove_entry(path: &Path) -> anyhow::Result<()> {
-    let is_file = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file());
-    let removed = if is_file {
+    let kind = fs::symlink_metadata(path)
+        .with_context(|| format!("inspecting {}", path.display()))?
+        .file_type();
+    if kind.is_symlink() {
+        return links::remove(path);
+    }
+    let removed = if kind.is_file() {
         fs::remove_file(path)
     } else {
-        // Removes a symlink itself, not what it points to.
         fs::remove_dir_all(path)
     };
     removed.with_context(|| format!("removing {}", path.display()))
@@ -225,15 +230,18 @@ mod tests {
         assert!(file_hashes_equal(&hashes, &legacy));
     }
 
-    #[cfg(unix)]
     #[test]
     fn links_inside_a_skill_are_copied_as_files_and_loops_are_refused() {
-        use std::os::unix::fs::symlink;
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("src");
         fs::create_dir_all(src.join("docs")).unwrap();
         fs::write(src.join("docs/a.md"), "a").unwrap();
-        symlink("docs/a.md", src.join("SKILL.md")).unwrap();
+        let relative = Path::new("docs").join("a.md");
+        if links::create_file(&relative, &src.join("SKILL.md")).unwrap()
+            == links::FileLink::NotPermitted
+        {
+            fs::copy(src.join(relative), src.join("SKILL.md")).unwrap();
+        }
 
         let tree = SkillTree::read(&src).unwrap();
         let dest = tmp.path().join("skills/one");
@@ -246,12 +254,20 @@ mod tests {
         assert_eq!(compute_dir_file_hashes(&dest).unwrap(), tree.hashes);
         assert_eq!(fs::read_dir(dest.parent().unwrap()).unwrap().count(), 1);
 
-        symlink("..", src.join("docs/up")).unwrap();
+        // Replacing a link leaves what it points to alone.
+        let mine = tmp.path().join("mine");
+        fs::rename(&dest, &mine).unwrap();
+        links::create_dir(&mine, &dest).unwrap();
+        tree.install(&dest).unwrap();
+        assert!(!dest.is_symlink());
+        assert_eq!(compute_dir_file_hashes(&mine).unwrap(), tree.hashes);
+
+        links::create_dir(&src, &src.join("docs/up")).unwrap();
         let err = SkillTree::read(&src).unwrap_err();
         assert!(err.to_string().contains("symlink loop"), "{err}");
 
-        fs::remove_file(src.join("docs/up")).unwrap();
-        symlink(tmp.path(), src.join("out")).unwrap();
+        links::remove(&src.join("docs/up")).unwrap();
+        links::create_dir(tmp.path(), &src.join("out")).unwrap();
         assert!(SkillTree::read(&src).is_err());
     }
 }

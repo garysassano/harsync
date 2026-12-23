@@ -76,6 +76,8 @@ pub struct HarnessSpec {
     pub one_skill_per_name: bool,
     /// Global instructions file path (e.g. `~/.claude/CLAUDE.md`), if supported.
     pub instructions_file: Option<&'static str>,
+    /// Whether an `@path` line in the instructions file includes another file, wherever it is.
+    pub instructions_import: bool,
     /// Default configuration root, which a profile's `config_dir` replaces.
     pub config_dir: Option<&'static str>,
     /// Environment variable that overrides the harness's configuration root.
@@ -99,6 +101,7 @@ const BUILT_IN_HARNESSES: &[HarnessSpec] = &[
         also_scans: &[],
         one_skill_per_name: false,
         instructions_file: Some("~/.claude/CLAUDE.md"),
+        instructions_import: true,
         config_dir: Some("~/.claude"),
         env_var: Some("CLAUDE_CONFIG_DIR"),
         mcp: Some(McpSpec {
@@ -118,6 +121,7 @@ const BUILT_IN_HARNESSES: &[HarnessSpec] = &[
         }],
         one_skill_per_name: false,
         instructions_file: Some("~/.codex/AGENTS.md"),
+        instructions_import: false,
         config_dir: Some("~/.codex"),
         env_var: Some("CODEX_HOME"),
         mcp: Some(McpSpec {
@@ -143,6 +147,7 @@ const BUILT_IN_HARNESSES: &[HarnessSpec] = &[
         ],
         one_skill_per_name: true,
         instructions_file: Some("$XDG_CONFIG_HOME/opencode/AGENTS.md"),
+        instructions_import: false,
         config_dir: Some("$XDG_CONFIG_HOME/opencode"),
         env_var: Some("OPENCODE_CONFIG_DIR"),
         mcp: Some(McpSpec {
@@ -162,6 +167,7 @@ const BUILT_IN_HARNESSES: &[HarnessSpec] = &[
         }],
         one_skill_per_name: true,
         instructions_file: Some("~/.gemini/config/AGENTS.md"),
+        instructions_import: false,
         config_dir: None,
         env_var: None,
         mcp: Some(McpSpec {
@@ -178,6 +184,7 @@ const BUILT_IN_HARNESSES: &[HarnessSpec] = &[
         also_scans: &[],
         one_skill_per_name: false,
         instructions_file: Some("~/.kiro/steering/AGENTS.md"),
+        instructions_import: false,
         config_dir: None,
         env_var: None,
         mcp: Some(McpSpec {
@@ -197,6 +204,7 @@ const BUILT_IN_HARNESSES: &[HarnessSpec] = &[
         }],
         one_skill_per_name: false,
         instructions_file: Some("~/.pi/agent/AGENTS.md"),
+        instructions_import: false,
         config_dir: Some("~/.pi/agent"),
         env_var: Some("PI_CODING_AGENT_DIR"),
         mcp: Some(McpSpec {
@@ -216,6 +224,7 @@ const BUILT_IN_HARNESSES: &[HarnessSpec] = &[
         }],
         one_skill_per_name: true,
         instructions_file: Some("~/.omp/agent/AGENTS.md"),
+        instructions_import: false,
         config_dir: Some("~/.omp/agent"),
         env_var: Some("PI_CODING_AGENT_DIR"),
         mcp: Some(McpSpec {
@@ -235,6 +244,7 @@ const BUILT_IN_HARNESSES: &[HarnessSpec] = &[
         }],
         one_skill_per_name: true,
         instructions_file: Some("~/.dsh/AGENTS.md"),
+        instructions_import: false,
         config_dir: Some("~/.dsh"),
         env_var: Some("DSH_HOME"),
         mcp: Some(McpSpec {
