@@ -7,7 +7,7 @@ One desired state for every AI coding harness: keep skills, global instructions,
 Generate a starter `~/.config/harsync/config.toml` from the harnesses already installed on your machine (`harsync init --write`), or write one directly (override with `--config` / `$HARSYNC_CONFIG`). Declare harnesses once under `[harnesses]`, MCP servers under `[mcp.<name>]`, and bundles under `[bundles.<name>]`:
 
 ```toml
-#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.4.0/schema/config.schema.json
+#:schema https://raw.githubusercontent.com/garysassano/harsync/v0.5.0/schema/config.schema.json
 
 [include]
 layers = ["local.toml"]
