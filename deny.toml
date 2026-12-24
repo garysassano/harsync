@@ -6,6 +6,9 @@ all-features = true
 
 [advisories]
 yanked = "deny"
+# By default only direct dependencies are checked for these.
+unmaintained = "all"
+unsound = "all"
 ignore = []
 
 [licenses]

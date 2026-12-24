@@ -152,7 +152,7 @@ jobs:
           mise_dir: ${{ runner.temp }}/mise
           mise_toml: |
             [tools]
-            biome = "2.6.9"
+            biome = "2.6.12"
             # What `mise run lint:workflows` runs.
             arbitre = "3.1.0"
       - parallel:
