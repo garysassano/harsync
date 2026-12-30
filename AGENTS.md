@@ -17,6 +17,8 @@ Changes go through a pull request, squash-merged after CI passes on Linux, macOS
 
 PR titles, and so the commits on `main`, follow [Conventional Commits](https://www.conventionalcommits.org/): `<type>(<scope>): <description>`, checked by `.github/workflows/pr-title.yml`. Types: `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`, `style`. Scopes name the area (`config`, `harnesses`, `state`, `skills`, `instructions`, `mcp`, `bundles`, `doctor`, `cli`, `deps`, `release`). Mark a breaking change with `!` before the colon and name it in the body. Direct commits to `main` follow the same format.
 
+Put backticks around code identifiers in PR titles, as in ``fix(harnesses): honor `XDG_CONFIG_HOME` for OpenCode``.
+
 Before pushing, run `cargo fmt --all`, `CARGO_BUILD_WARNINGS=deny cargo clippy --all-targets`, `cargo test`, `cargo deny --locked check`, `CARGO_BUILD_WARNINGS=deny cargo doc --workspace --no-deps` and (on a clean tree) `cargo package --workspace --locked --no-verify`. Format Markdown and YAML with `biome format --write`, then run `biome check .` and `arbitre`, as CI does.
 
 Workflows name actions by major version (`actions/checkout@v7`), and `.github/workflows/actions.lock` pins each to a commit, transitive actions included. After changing a `uses:`, run `gh actions-lock --no-narrow` and commit the lockfile; `gh actions-lock --no-narrow --relock` takes new releases. CI checks the lockfile on every pull request.
